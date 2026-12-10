@@ -32,9 +32,9 @@ targets = []
 path = "src/lib.rs"
 
 [dependencies]
-cxx = "1.0.205"
+cxx = "1.0.206"
 
 [build-dependencies]
-cxx-build = "1.0.205"
+cxx-build = "1.0.206"
 
 [dev-dependencies]
