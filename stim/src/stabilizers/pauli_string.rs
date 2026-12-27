@@ -579,10 +579,7 @@ impl PauliString {
         max_weight: usize,
         allowed_paulis: &str,
     ) -> crate::Result<crate::PauliStringIterator> {
-        if !allowed_paulis
-            .bytes()
-            .all(|p| matches!(p, b'X' | b'Y' | b'Z'))
-        {
+        if !allowed_paulis.bytes().all(|p| matches!(p, b'X'..=b'Z')) {
             return Err(crate::StimError::new(
                 "allowed_paulis may only contain X, Y, and Z",
             ));
