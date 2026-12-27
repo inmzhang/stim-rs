@@ -42,7 +42,7 @@ targets = []
 path = "src/lib.rs"
 
 [dependencies]
-cxx = "1.0.205"
+cxx = "1.0.206"
 
 [build-dependencies]
-cxx-build = { version = "1.0.205", features = ["parallel"] }
+cxx-build = { version = "1.0.206", features = ["parallel"] }
