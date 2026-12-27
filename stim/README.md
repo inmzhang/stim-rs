@@ -1,18 +1,25 @@
 # stim
 
-Safe Rust bindings for Stim, a high-performance stabilizer circuit simulator and analyzer.
+Safe Rust bindings for [Stim 1.16.0](https://github.com/quantumlib/Stim/tree/v1.16.0).
+Building requires Rust 1.88+ and a C++20 compiler. The companion
+[`stim-cxx`](https://crates.io/crates/stim-cxx) crate bundles Stim's C++ source.
 
-- crates.io: <https://crates.io/crates/stim>
-- docs.rs: <https://docs.rs/stim>
+```rust
+fn main() -> stim::Result<()> {
+    let circuit: stim::Circuit = "X 0\nM 0 1".parse()?;
+    let mut sampler = circuit.try_compile_sampler(false, 42)?;
+    assert_eq!(sampler.try_sample_bit_packed(3)?, [1, 1, 1]);
+    Ok(())
+}
+```
 
-This crate is the safe public Rust surface. The low-level native bridge lives in the companion `stim-cxx` crate.
+Reuse a compiled sampler across batches. Use `sample` for a boolean
+`ndarray`, or `try_sample_bit_packed` for a byte-aligned row per shot,
+least significant bit first. The checked methods return `stim::Result<T>`.
 
-## Rust-only utilities
+Rust also provides `stim::noise::UniformDepolarizing` and `stim::noise::Si1000`.
+Apply either preset or a custom `stim::noise::NoiseModel` with
+`stim::Circuit::with_noise`.
 
-Beyond the direct safe wrapper surface, this crate also ships a pure-Rust noise
-model layer:
-
-- `stim::UniformDepolarizing` and `stim::Si1000` provide ready-made presets for
-  common stabilizer-noise workflows.
-- `stim::Circuit::with_noise(...)` applies one of those pure-Rust noise models
-  to an existing circuit.
+See the [Rust documentation](https://docs.rs/stim/) and the
+[Python-to-Rust API map](https://github.com/inmzhang/stim-rs/blob/main/docs/api.md).

@@ -1,5 +1,4 @@
 use std::fmt::{self, Debug, Display, Formatter};
-use std::hash::{Hash, Hasher};
 
 use crate::{CircuitErrorLocation, DemTargetWithCoords};
 
@@ -63,7 +62,7 @@ use crate::{CircuitErrorLocation, DemTargetWithCoords};
 /// ```
 ///
 /// [`CircuitErrorLocation`]: crate::CircuitErrorLocation
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExplainedError {
     dem_error_terms: Vec<DemTargetWithCoords>,
     circuit_error_locations: Vec<CircuitErrorLocation>,
@@ -123,38 +122,9 @@ impl ExplainedError {
     }
 }
 
-impl Eq for ExplainedError {}
-
-impl PartialOrd for ExplainedError {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ExplainedError {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.dem_error_terms
-            .cmp(&other.dem_error_terms)
-            .then_with(|| {
-                self.circuit_error_locations
-                    .cmp(&other.circuit_error_locations)
-            })
-    }
-}
-
-impl Hash for ExplainedError {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.dem_error_terms.hash(state);
-        self.circuit_error_locations.hash(state);
-    }
-}
-
 impl Display for ExplainedError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(
-            "ExplainedError {
-    dem_error_terms: ",
-        )?;
+        f.write_str("ExplainedError {\n    dem_error_terms: ")?;
         for (index, term) in self.dem_error_terms.iter().enumerate() {
             if index > 0 {
                 f.write_str(" ")?;
@@ -162,23 +132,15 @@ impl Display for ExplainedError {
             write!(f, "{term}")?;
         }
         if self.circuit_error_locations.is_empty() {
-            f.write_str(
-                "
-    [no single circuit error had these exact symptoms]",
-            )?;
+            f.write_str("\n    [no single circuit error had these exact symptoms]")?;
         } else {
             for location in &self.circuit_error_locations {
-                f.write_str(
-                    "
-",
-                )?;
-                write_indented_lines(f, &location.to_string(), "    ")?;
+                for line in location.to_string().lines() {
+                    write!(f, "\n    {line}")?;
+                }
             }
         }
-        f.write_str(
-            "
-}",
-        )
+        f.write_str("\n}")
     }
 }
 
@@ -189,20 +151,6 @@ impl Debug for ExplainedError {
             .field("circuit_error_locations", &self.circuit_error_locations)
             .finish()
     }
-}
-
-fn write_indented_lines(f: &mut Formatter<'_>, value: &str, indent: &str) -> fmt::Result {
-    for (index, line) in value.lines().enumerate() {
-        if index > 0 {
-            f.write_str(
-                "
-",
-            )?;
-        }
-        f.write_str(indent)?;
-        f.write_str(line)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -34,7 +34,7 @@ use super::GateTarget;
 /// assert!(pauli.coords().is_empty());
 /// assert_eq!(pauli.to_string(), "X5");
 /// ```
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct GateTargetWithCoords {
     gate_target: GateTarget,
     coords: Vec<f64>,
@@ -82,6 +82,12 @@ impl GateTargetWithCoords {
     }
 }
 
+impl PartialEq for GateTargetWithCoords {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
 impl Eq for GateTargetWithCoords {}
 
 impl PartialOrd for GateTargetWithCoords {
@@ -94,33 +100,21 @@ impl Ord for GateTargetWithCoords {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.gate_target
             .cmp(&other.gate_target)
-            .then_with(|| compare_coord_slices(&self.coords, &other.coords))
+            .then_with(|| crate::common::compare_f64_slices(&self.coords, &other.coords))
     }
 }
 
 impl Hash for GateTargetWithCoords {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.gate_target.hash(state);
-        for coord in &self.coords {
-            coord.to_bits().hash(state);
-        }
+        crate::common::hash_f64_slice(&self.coords, state);
     }
 }
 
 impl Display for GateTargetWithCoords {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.gate_target)?;
-        if !self.coords.is_empty() {
-            f.write_str("[coords ")?;
-            for (index, coord) in self.coords.iter().enumerate() {
-                if index > 0 {
-                    f.write_str(",")?;
-                }
-                write!(f, "{coord}")?;
-            }
-            f.write_str("]")?;
-        }
-        Ok(())
+        crate::common::write_coords(f, &self.coords)
     }
 }
 
@@ -131,16 +125,6 @@ impl fmt::Debug for GateTargetWithCoords {
             .field("coords", &self.coords)
             .finish()
     }
-}
-
-fn compare_coord_slices(left: &[f64], right: &[f64]) -> std::cmp::Ordering {
-    for (l, r) in left.iter().zip(right.iter()) {
-        let cmp = l.to_bits().cmp(&r.to_bits());
-        if cmp != std::cmp::Ordering::Equal {
-            return cmp;
-        }
-    }
-    left.len().cmp(&right.len())
 }
 
 #[cfg(test)]

@@ -1,10 +1,16 @@
 use std::{
     env, fs,
-    path::{Path, PathBuf},
+    path::{Path, PathBuf, absolute},
     process::Command,
 };
 
-const PINNED_STIM_COMMIT: &str = "e9cc7dee0a67bb4dbea2733f0170d03dcecd3cd0";
+fn pinned_commit() -> &'static str {
+    include_str!("upstream.toml")
+        .lines()
+        .find_map(|line| line.strip_prefix("commit = \"")?.strip_suffix('"'))
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .expect("missing or invalid commit in upstream.toml")
+}
 
 fn collect_vendor_sources(vendor_dir: &Path) -> Vec<PathBuf> {
     let file_list = vendor_dir.join("file_lists").join("source_files_no_main");
@@ -15,12 +21,35 @@ fn collect_vendor_sources(vendor_dir: &Path) -> Vec<PathBuf> {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .map(|line| {
-            let path = vendor_dir.join(line);
-            println!("cargo:rerun-if-changed={}", path.display());
-            path
-        })
+        .map(|line| vendor_dir.join(line))
         .collect()
+}
+
+fn watch_tree(dir: &Path, vendor: bool) {
+    // The vendor source list tracks additions. A directory-wide watch would also track upstream tests.
+    if !vendor {
+        println!("cargo:rerun-if-changed={}", dir.display());
+    }
+    for entry in fs::read_dir(dir).expect("missing Stim source directory") {
+        let entry = entry.expect("cannot read Stim source directory");
+        let path = entry.path();
+        if entry.file_type().expect("cannot stat source file").is_dir() {
+            watch_tree(&path, vendor);
+            continue;
+        }
+        if vendor {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".py")
+                || [".test.", ".perf.", ".pybind."]
+                    .iter()
+                    .any(|suffix| name.contains(suffix))
+            {
+                continue;
+            }
+        }
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
 }
 
 fn env_is_true(name: &str) -> bool {
@@ -30,23 +59,42 @@ fn env_is_true(name: &str) -> bool {
     )
 }
 
-fn prebuilt_names(target: &str) -> Option<(&'static str, &'static str, &'static str)> {
-    if target.ends_with("windows-msvc") {
-        Some(("libstim.lib", "libstim", "lib"))
-    } else if target.ends_with("unknown-linux-gnu") || target == "aarch64-apple-darwin" {
-        Some(("libstim.a", "stim", "a"))
-    } else {
-        None
-    }
+struct PrebuiltTarget {
+    local_name: &'static str,
+    link_name: &'static str,
+    extension: &'static str,
+    width: &'static str,
 }
 
-fn prebuilt_simd_width(target: &str) -> Option<u16> {
-    if target.starts_with("x86_64-") {
-        Some(128)
-    } else if target.starts_with("aarch64-") {
-        Some(64)
-    } else {
-        None
+fn prebuilt_target(target: &str) -> Option<PrebuiltTarget> {
+    match target {
+        "x86_64-pc-windows-msvc" => {
+            // The Windows archive links the dynamic MSVC runtime.
+            if env::var("CARGO_CFG_TARGET_FEATURE")
+                .is_ok_and(|features| features.split(',').any(|f| f == "crt-static"))
+            {
+                return None;
+            }
+            Some(PrebuiltTarget {
+                local_name: "libstim.lib",
+                link_name: "libstim",
+                extension: "lib",
+                width: "64",
+            })
+        }
+        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" | "aarch64-apple-darwin" => {
+            Some(PrebuiltTarget {
+                local_name: "libstim.a",
+                link_name: "stim",
+                extension: "a",
+                width: if target.starts_with("x86_64-") {
+                    "128"
+                } else {
+                    "64"
+                },
+            })
+        }
+        _ => None,
     }
 }
 
@@ -69,8 +117,7 @@ fn release_asset_url(target: &str, extension: &str) -> String {
     )
 }
 
-fn expected_sha256(asset_name: &str) -> Option<String> {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").ok()?);
+fn expected_sha256(manifest_dir: &Path, asset_name: &str) -> Option<String> {
     let manifest = fs::read_to_string(manifest_dir.join("prebuilt-sha256.txt")).ok()?;
     manifest
         .lines()
@@ -81,7 +128,14 @@ fn expected_sha256(asset_name: &str) -> Option<String> {
             Some((parts.next()?, parts.next()?))
         })
         .find_map(|(hash, name)| {
-            (name == asset_name && hash.len() == 64).then(|| hash.to_ascii_lowercase())
+            if name != asset_name {
+                return None;
+            }
+            assert!(
+                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid SHA-256 entry for {name}"
+            );
+            Some(hash.to_ascii_lowercase())
         })
 }
 
@@ -106,10 +160,14 @@ fn computed_sha256(path: &Path) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .find(|part| part.len() == 64 && part.chars().all(|c| c.is_ascii_hexdigit()))
-        .map(|part| part.to_ascii_lowercase())
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let hash = if cfg!(windows) {
+        stdout.lines().nth(1)?.trim()
+    } else {
+        stdout.lines().next()?.split_whitespace().next()?
+    };
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hash.to_ascii_lowercase())
 }
 
 fn hash_matches(path: &Path, expected_hash: &str) -> bool {
@@ -123,30 +181,58 @@ fn copy_prebuilt_asset(source: &Path, out_dir: &Path, local_name: &str) -> Optio
     Some(cache_dir)
 }
 
-fn find_prebuilt_dir(target: &str, out_dir: &Path) -> Option<(PathBuf, &'static str)> {
-    if env_is_true("STIM_RS_BUILD_FROM_SOURCE") || env_is_true("CARGO_NET_OFFLINE") {
+fn find_prebuilt_dir(
+    target: &str,
+    manifest_dir: &Path,
+    out_dir: &Path,
+) -> Option<(PathBuf, &'static str, PrebuiltTarget)> {
+    if env_is_true("STIM_RS_BUILD_FROM_SOURCE") {
         return None;
     }
-
-    let (local_name, _link_name, extension) = prebuilt_names(target)?;
+    let Some(spec) = prebuilt_target(target) else {
+        if env::var_os("STIM_RS_PREBUILT_DIR").is_some() {
+            println!(
+                "cargo:warning=STIM_RS_PREBUILT_DIR is unsupported for {target} with these target features; building Stim from source"
+            );
+        }
+        return None;
+    };
+    let PrebuiltTarget {
+        local_name,
+        extension,
+        ..
+    } = spec;
     if let Ok(dir) = env::var("STIM_RS_PREBUILT_DIR") {
-        let dir = PathBuf::from(dir);
-        if dir.join(local_name).exists() {
-            return Some((dir, "prebuilt-dir"));
+        let dir = absolute(&dir).expect("invalid STIM_RS_PREBUILT_DIR");
+        let local = dir.join(local_name);
+        if local.is_file() {
+            println!("cargo:rerun-if-changed={}", local.display());
+            return Some((dir, "prebuilt-dir", spec));
         }
-        let asset = dir.join(release_asset_name(target, extension));
-        if asset.exists() {
-            return copy_prebuilt_asset(&asset, out_dir, local_name)
-                .map(|dir| (dir, "prebuilt-dir"));
+        let name = release_asset_name(target, extension);
+        let asset = dir.join(&name);
+        println!("cargo:rerun-if-changed={}", asset.display());
+        assert!(
+            asset.is_file(),
+            "missing Stim library in STIM_RS_PREBUILT_DIR: {name}"
+        );
+        if let Some(hash) = expected_sha256(manifest_dir, &name) {
+            assert!(hash_matches(&asset, &hash), "invalid checksum for {name}");
         }
+        let dir = copy_prebuilt_asset(&asset, out_dir, local_name)
+            .expect("missing or unreadable Stim library in STIM_RS_PREBUILT_DIR");
+        return Some((dir, "prebuilt-dir", spec));
     }
 
     let cache_dir = out_dir.join("stim-rs-prebuilt");
     let lib_path = cache_dir.join(local_name);
     let asset_name = release_asset_name(target, extension);
-    let expected_hash = expected_sha256(&asset_name)?;
+    let expected_hash = expected_sha256(manifest_dir, &asset_name)?;
     if lib_path.exists() && hash_matches(&lib_path, &expected_hash) {
-        return Some((cache_dir, "prebuilt"));
+        return Some((cache_dir, "prebuilt", spec));
+    }
+    if env_is_true("CARGO_NET_OFFLINE") {
+        return None;
     }
 
     fs::create_dir_all(&cache_dir).ok()?;
@@ -168,7 +254,7 @@ fn find_prebuilt_dir(target: &str, out_dir: &Path) -> Option<(PathBuf, &'static 
         Ok(status)
             if status.success() && lib_path.exists() && hash_matches(&lib_path, &expected_hash) =>
         {
-            Some((cache_dir, "prebuilt"))
+            Some((cache_dir, "prebuilt", spec))
         }
         _ => {
             let _ = fs::remove_file(&lib_path);
@@ -182,10 +268,12 @@ fn find_prebuilt_dir(target: &str, out_dir: &Path) -> Option<(PathBuf, &'static 
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=include/stim_rs_bridge.h");
+    println!("cargo:rerun-if-changed=upstream.toml");
+    println!("cargo:rerun-if-changed=prebuilt-sha256.txt");
     println!("cargo:rerun-if-changed=src/lib.rs");
-    println!("cargo:rerun-if-changed=src/ffi/circuit.cc");
-    println!("cargo:rerun-if-changed=src/ffi/smoke.cc");
+    watch_tree(Path::new("include"), false);
+    watch_tree(Path::new("src/ffi"), false);
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rerun-if-env-changed=STIM_RS_VENDOR_DIR");
     println!("cargo:rerun-if-env-changed=STIM_RS_BUILD_FROM_SOURCE");
     println!("cargo:rerun-if-env-changed=STIM_RS_PREBUILT_DIR");
@@ -201,73 +289,77 @@ fn main() {
         Ok(path) => (PathBuf::from(path), "override"),
         Err(_) => (packaged_vendor_dir, "packaged"),
     };
-    if !vendor_dir.exists() {
+    println!("cargo:rustc-env=STIM_RS_CXX_STANDARD=c++20");
+    println!(
+        "cargo:rustc-env=STIM_RS_PINNED_STIM_COMMIT={}",
+        pinned_commit()
+    );
+    println!("cargo:rustc-env=STIM_RS_TARGET={target}");
+    println!(
+        "cargo:rustc-env=STIM_RS_VENDOR_STIM_DIR={}",
+        vendor_dir.display()
+    );
+    if env_is_true("DOCS_RS") {
+        println!("cargo:rustc-env=STIM_RS_VENDOR_STIM_MODE=docs");
+        return;
+    }
+    let vendor_src_dir = vendor_dir.join("src");
+    if !vendor_src_dir.join("stim.h").is_file() {
         panic!(
-            "Stim vendor directory is required at {}",
+            "missing Stim source in {}. Run git submodule update --init --recursive",
             vendor_dir.display()
         );
     }
 
-    let vendor_src_dir = vendor_dir.join("src");
+    watch_tree(&vendor_src_dir, true);
     let prebuilt = if vendor_mode == "packaged" {
-        find_prebuilt_dir(&target, &out_dir)
+        find_prebuilt_dir(&target, &manifest_dir, &out_dir)
     } else {
         None
     };
 
-    println!("cargo:rustc-env=STIM_RS_CXX_STANDARD=c++20");
-    println!("cargo:rustc-env=STIM_RS_PINNED_STIM_COMMIT={PINNED_STIM_COMMIT}");
-    println!("cargo:rustc-env=STIM_RS_TARGET={target}");
     println!(
         "cargo:rustc-env=STIM_RS_VENDOR_STIM_MODE={}",
         prebuilt
             .as_ref()
-            .map(|(_, mode)| *mode)
+            .map(|(_, mode, _)| *mode)
             .unwrap_or(vendor_mode)
-    );
-    println!(
-        "cargo:rustc-env=STIM_RS_VENDOR_STIM_DIR={}",
-        vendor_dir.display()
     );
 
     let mut build = cxx_build::bridge("src/lib.rs");
     if prebuilt.is_none() {
         build.files(collect_vendor_sources(&vendor_dir));
     }
+    let mut sources = fs::read_dir("src/ffi")
+        .expect("missing bridge sources")
+        .map(|file| file.expect("cannot read bridge source").path())
+        .filter(|file| file.extension().is_some_and(|ext| ext == "cc"))
+        .collect::<Vec<_>>();
+    sources.sort();
     build
-        .file("src/ffi/circuit.cc")
-        .file("src/ffi/smoke.cc")
+        .files(sources)
         .std("c++20")
         .warnings(false)
         .include("include")
         .include(&vendor_dir)
         .include(&vendor_src_dir);
-    build.define("STIM_RS_VENDOR_STIM_PRESENT", Some("1"));
-    if prebuilt.is_some() {
-        match prebuilt_simd_width(&target) {
-            Some(128) => {
-                if target.ends_with("windows-msvc") {
-                    build.flag_if_supported("/arch:SSE2");
-                } else {
-                    build.flag_if_supported("-mno-avx2");
-                    build.flag_if_supported("-msse2");
-                }
-            }
-            Some(64) if !target.ends_with("windows-msvc") => {
-                build.flag_if_supported("-mno-avx2");
-                build.flag_if_supported("-mno-sse2");
-            }
-            _ => {}
+    if !build.get_compiler().is_like_msvc() {
+        // Stim's SIMD storage is accessed through several different pointer types.
+        build.flag_if_supported("-fno-strict-aliasing");
+        if prebuilt
+            .as_ref()
+            .is_some_and(|(_, _, spec)| spec.width == "128")
+        {
+            build.flag("-mno-avx2").flag("-msse2");
         }
     }
 
-    if let Some((dir, _mode)) = &prebuilt {
+    if let Some((dir, _, spec)) = &prebuilt {
+        build.define("STIM_RS_PREBUILT_WIDTH", Some(spec.width));
         println!("cargo:rustc-link-search=native={}", dir.display());
     }
     build.compile("stim-cxx-bridge");
-    if prebuilt.is_some() {
-        let (_local_name, link_name, _extension) =
-            prebuilt_names(&target).expect("prebuilt target changed during build");
-        println!("cargo:rustc-link-lib=static={link_name}");
+    if let Some((_, _, spec)) = prebuilt {
+        println!("cargo:rustc-link-lib=static={}", spec.link_name);
     }
 }

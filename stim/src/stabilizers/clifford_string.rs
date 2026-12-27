@@ -1,6 +1,7 @@
 use std::fmt::{self, Display, Formatter};
 use std::ops::{Add, AddAssign, Mul, MulAssign};
 use std::str::FromStr;
+use stim_cxx::PauliAxis;
 
 /// A replacement value accepted by [`CliffordString::set`].
 ///
@@ -8,6 +9,7 @@ use std::str::FromStr;
 /// `"S"`) or a [`crate::Gate`] enum value. Both variants
 /// are converted through the corresponding [`From`] implementations, so
 /// callers can pass either type directly.
+#[derive(Debug)]
 pub enum CliffordGateValue<'a> {
     /// A gate name like `"H"`, `"S"`, or `"SQRT_X"`.
     Name(&'a str),
@@ -85,9 +87,14 @@ impl CliffordString {
     /// ```
     #[must_use]
     pub fn new(num_qubits: usize) -> Self {
-        Self {
-            inner: stim_cxx::CliffordString::new(num_qubits),
-        }
+        Self::try_new(num_qubits).expect("invalid Clifford string dimensions")
+    }
+
+    /// Creates an identity Clifford string with checked dimensions.
+    pub fn try_new(num_qubits: usize) -> crate::Result<Self> {
+        Ok(Self {
+            inner: stim_cxx::CliffordString::try_new(num_qubits)?,
+        })
     }
 
     /// Parses a Clifford string from a comma-separated list of gate names.
@@ -185,9 +192,21 @@ impl CliffordString {
     /// ```
     #[must_use]
     pub fn random(num_qubits: usize) -> Self {
-        Self {
-            inner: stim_cxx::CliffordString::random(num_qubits),
-        }
+        Self::try_random(num_qubits).expect("cannot sample a random Clifford string")
+    }
+
+    /// Samples a Clifford string, reporting invalid dimensions or a seed error.
+    pub fn try_random(num_qubits: usize) -> crate::Result<Self> {
+        Ok(Self {
+            inner: stim_cxx::CliffordString::try_random(num_qubits)?,
+        })
+    }
+
+    /// Repeats the string, returning an error if the result is too large.
+    pub fn try_repeat(&self, repetitions: u64) -> crate::Result<Self> {
+        Ok(Self {
+            inner: self.inner.repeat(repetitions)?,
+        })
     }
 
     /// Returns a 24-element Clifford string containing each single-qubit Clifford
@@ -309,20 +328,13 @@ impl CliffordString {
         index: isize,
         value: impl Into<CliffordGateValue<'a>>,
     ) -> crate::Result<()> {
-        let normalized = crate::normalize_index(index, self.len())
-            .ok_or_else(|| crate::StimError::new(format!("index {index} out of range")))?;
         let replacement = match value.into() {
-            CliffordGateValue::Name(name) => crate::Gate::new(name)?.name().to_string(),
-            CliffordGateValue::Gate(gate) => gate.name().to_string(),
+            CliffordGateValue::Name(name) => name,
+            CliffordGateValue::Gate(gate) => gate.name(),
         };
-        let mut parts: Vec<String> = if self.is_empty() {
-            Vec::new()
-        } else {
-            self.to_string().split(',').map(str::to_owned).collect()
-        };
-        parts[normalized] = replacement;
-        *self = parts.join(",").parse::<Self>()?;
-        Ok(())
+        self.inner
+            .set_item(index as i64, replacement)
+            .map_err(Into::into)
     }
 
     /// Returns a sub-sequence of the Clifford string selected by Python-style
@@ -357,12 +369,11 @@ impl CliffordString {
         if step == 0 {
             return Err(crate::StimError::new("slice step cannot be zero"));
         }
-        let indices = crate::compute_slice_indices(self.len() as isize, start, stop, step);
-        let slice_length = i64::try_from(indices.len())
-            .map_err(|_| crate::StimError::new("slice result length overflow"))?;
-        let start = indices.first().copied().unwrap_or(0) as i64;
+        let (start, count) = crate::slice_bounds(self.len() as isize, start, stop, step);
         Ok(Self {
-            inner: self.inner.get_slice(start, step as i64, slice_length),
+            inner: self
+                .inner
+                .get_slice(start as i64, step as i64, count as i64),
         })
     }
 
@@ -389,14 +400,8 @@ impl CliffordString {
     /// assert_eq!(signs, vec![false, true, false, false]);
     /// ```
     pub fn x_outputs(&self) -> (crate::PauliString, Vec<bool>) {
-        let signs = self.inner.x_signs_bit_packed();
-        (
-            crate::PauliString {
-                inner: self.inner.x_outputs(),
-                imag: false,
-            },
-            crate::unpack_bits(&signs, self.len()),
-        )
+        let (paulis, signs) = self.x_outputs_bit_packed();
+        (paulis, crate::unpack_bits(&signs, self.len()))
     }
 
     /// Returns the X outputs with sign data in bit-packed form.
@@ -414,14 +419,8 @@ impl CliffordString {
     /// assert_eq!(signs, vec![2]);
     /// ```
     pub fn x_outputs_bit_packed(&self) -> (crate::PauliString, Vec<u8>) {
-        let signs = self.inner.x_signs_bit_packed();
-        (
-            crate::PauliString {
-                inner: self.inner.x_outputs(),
-                imag: false,
-            },
-            signs,
-        )
+        let (inner, signs) = self.inner.axis_outputs(PauliAxis::X);
+        (crate::PauliString::from_real(inner), signs)
     }
 
     /// Returns what each Clifford in the string conjugates a Y input into.
@@ -441,14 +440,8 @@ impl CliffordString {
     /// assert_eq!(signs, vec![false, true, true, true]);
     /// ```
     pub fn y_outputs(&self) -> (crate::PauliString, Vec<bool>) {
-        let signs = self.inner.y_signs_bit_packed();
-        (
-            crate::PauliString {
-                inner: self.inner.y_outputs(),
-                imag: false,
-            },
-            crate::unpack_bits(&signs, self.len()),
-        )
+        let (paulis, signs) = self.y_outputs_bit_packed();
+        (paulis, crate::unpack_bits(&signs, self.len()))
     }
 
     /// Returns the Y outputs with sign data in bit-packed form.
@@ -466,14 +459,8 @@ impl CliffordString {
     /// assert_eq!(signs, vec![14]);
     /// ```
     pub fn y_outputs_bit_packed(&self) -> (crate::PauliString, Vec<u8>) {
-        let signs = self.inner.y_signs_bit_packed();
-        (
-            crate::PauliString {
-                inner: self.inner.y_outputs(),
-                imag: false,
-            },
-            signs,
-        )
+        let (inner, signs) = self.inner.axis_outputs(PauliAxis::Y);
+        (crate::PauliString::from_real(inner), signs)
     }
 
     /// Returns what each Clifford in the string conjugates a Z input into.
@@ -496,14 +483,8 @@ impl CliffordString {
     /// assert_eq!(signs, vec![false, true, false, false]);
     /// ```
     pub fn z_outputs(&self) -> (crate::PauliString, Vec<bool>) {
-        let signs = self.inner.z_signs_bit_packed();
-        (
-            crate::PauliString {
-                inner: self.inner.z_outputs(),
-                imag: false,
-            },
-            crate::unpack_bits(&signs, self.len()),
-        )
+        let (paulis, signs) = self.z_outputs_bit_packed();
+        (paulis, crate::unpack_bits(&signs, self.len()))
     }
 
     /// Returns the Z outputs with sign data in bit-packed form.
@@ -521,14 +502,8 @@ impl CliffordString {
     /// assert_eq!(signs, vec![2]);
     /// ```
     pub fn z_outputs_bit_packed(&self) -> (crate::PauliString, Vec<u8>) {
-        let signs = self.inner.z_signs_bit_packed();
-        (
-            crate::PauliString {
-                inner: self.inner.z_outputs(),
-                imag: false,
-            },
-            signs,
-        )
+        let (inner, signs) = self.inner.axis_outputs(PauliAxis::Z);
+        (crate::PauliString::from_real(inner), signs)
     }
 
     /// Returns a new Clifford string with each gate raised to the given power.
@@ -681,12 +656,8 @@ impl Mul<u64> for CliffordString {
     type Output = Self;
 
     fn mul(self, rhs: u64) -> Self::Output {
-        Self {
-            inner: self
-                .inner
-                .repeat(rhs)
-                .expect("CliffordString repetition should fit platform size"),
-        }
+        self.try_repeat(rhs)
+            .expect("CliffordString repetition should fit platform size")
     }
 }
 

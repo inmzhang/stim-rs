@@ -1,0 +1,82 @@
+name: Check Stim release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable Stim tag (for example v1.16.0) or latest
+        default: latest
+        required: true
+        type: string
+  schedule:
+    - cron: '17 6 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      STIM_RS_BUILD_FROM_SOURCE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Resolve a stable upstream tag
+        id: release
+        env:
+          REQUESTED: ${{ inputs.tag || 'latest' }}
+        run: |
+          python3 tools/upstream.py check
+          tag=$REQUESTED
+          if [[ "$tag" == latest ]]; then tag=$(python3 tools/upstream.py latest); fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ "$tag" != "v$(python3 tools/upstream.py version)" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Checked Stim $tag" >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare release signatures and prepare a reviewable patch
+        if: steps.release.outputs.changed || github.event_name == 'workflow_dispatch'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -o pipefail
+          python3 tools/upstream.py update "$TAG" 2>&1 | tee upstream-report.txt
+      - name: Save the upgrade and report even on API drift
+        if: (success() || failure()) && steps.release.outputs.changed
+        run: |
+          git diff --binary -- stim-cxx/vendor/stim stim-cxx/upstream.toml > upstream.patch
+          if [[ -f upstream-report.txt ]]; then
+            cat upstream-report.txt >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: (success() || failure()) && steps.release.outputs.changed
+        with:
+          name: stim-${{ steps.release.outputs.tag }}
+          path: |
+            upstream.patch
+            upstream-report.txt
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.release.outputs.changed || github.event_name == 'workflow_dispatch'
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        if: steps.release.outputs.changed || github.event_name == 'workflow_dispatch'
+        with:
+          key: upstream-${{ hashFiles('stim-cxx/upstream.toml') }}
+          cache-workspace-crates: true
+      - uses: taiki-e/install-action@just
+        if: steps.release.outputs.changed || github.event_name == 'workflow_dispatch'
+      - uses: astral-sh/setup-uv@v10.4.2
+        if: steps.release.outputs.changed || github.event_name == 'workflow_dispatch'
+      - name: Test the candidate release and wheel
+        if: steps.release.outputs.changed || github.event_name == 'workflow_dispatch'
+        run: just verify conformance package-check benchmark-quick

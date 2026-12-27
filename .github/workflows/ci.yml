@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -10,62 +10,133 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  STIM_RS_BUILD_FROM_SOURCE: "1"
+  STIM_RS_TEST_MODE: packaged
+
 jobs:
-  lint-and-docs:
-    runs-on: ubuntu-latest
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('stim-cxx/upstream.toml') }}
+          cache-workspace-crates: true
+      - uses: taiki-e/install-action@just
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Check code, upstream pin, public API, tests and documentation
+        run: just verify
+      - name: Compare with the pinned Python wheel
+        run: just conformance
+      - name: Verify both packaged crates from bundled source
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/packages
+        run: just package-check
+      - name: Check docs.rs without a native build
+        env:
+          DOCS_RS: "1"
+          CARGO_TARGET_DIR: ${{ runner.temp }}/docs-rs
+        run: just doc-check
+
+  portability:
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            rust: stable
+          - os: windows-latest
+            rust: stable
+          - os: ubuntu-24.04
+            rust: 1.88.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.rust }}-${{ hashFiles('stim-cxx/upstream.toml') }}
+          cache-workspace-crates: true
+      - name: Check the minimum supported Rust version
+        if: matrix.rust != 'stable'
+        run: cargo check --locked --workspace --all-targets
+      - name: Run native unit and integration tests
+        if: matrix.rust == 'stable'
+        run: cargo test --locked --workspace --lib --tests
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: asan-${{ hashFiles('stim-cxx/upstream.toml') }}
+          workspaces: ". -> target/asan"
+          cache-workspace-crates: true
+      - name: Exercise native code under ASan and UBSan
+        run: bash tools/sanitize.sh
+
+  workflows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - run: shellcheck tools/*.sh
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uvx ruff check tools
+      - run: uvx ruff format --check tools
+      - uses: crate-ci/typos@v1.47.2
+
+  coverage:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Format
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Doc tests
-        run: cargo test --doc -p stim
-      - name: Package smoke check
-        run: |
-          cargo package -p stim-cxx --allow-dirty --locked
-          cargo package -p stim --allow-dirty --locked --no-verify --list > /tmp/stim-package-list.txt
-
-  coverage:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
         with:
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+          components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
-      - name: Install cargo-tarpaulin
-        run: cargo install cargo-tarpaulin --locked
-      - name: Collect stim coverage
-        run: cargo tarpaulin --package stim --engine llvm --out xml --output-dir coverage
-      - name: Upload coverage report to Codecov
-        uses: codecov/codecov-action@v7
         with:
-          files: coverage/cobertura.xml
+          key: coverage-${{ hashFiles('stim-cxx/upstream.toml') }}
+          cache-workspace-crates: true
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - run: cargo llvm-cov --locked --workspace --lib --tests --lcov --output-path lcov.info
+      - uses: codecov/codecov-action@v7
+        if: github.repository == 'inmzhang/stim-rs'
+        with:
+          files: lcov.info
           fail_ci_if_error: true
           token: ${{ secrets.CODECOV_TOKEN }}
-
-  test:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Workspace tests
-        run: cargo test --workspace

@@ -1,3 +1,6 @@
+[files]
+extend-exclude = ["stim-cxx/vendor/"]
+
 [default.extend-words]
 IY = "IY"
 countr = "countr"

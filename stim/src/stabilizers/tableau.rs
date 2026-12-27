@@ -1,9 +1,11 @@
 use std::fmt::{self, Display, Formatter};
 use std::ops::{Add, AddAssign, Mul};
-use std::pin::Pin;
 use std::str::FromStr;
+use stim_cxx::PauliAxis;
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+
+use crate::common::bit_packing::{contiguous_slice, pack_rows_array, unpack_rows_array};
 
 type TableauNumpyBool = (
     Array2<bool>,
@@ -139,9 +141,14 @@ impl Tableau {
     /// ```
     #[must_use]
     pub fn new(num_qubits: usize) -> Self {
-        Self {
-            inner: stim_cxx::Tableau::new(num_qubits),
-        }
+        Self::try_new(num_qubits).expect("invalid tableau dimensions")
+    }
+
+    /// Like [`Self::new`], returning an error for unsupported dimensions.
+    pub fn try_new(num_qubits: usize) -> crate::Result<Self> {
+        Ok(Self {
+            inner: stim_cxx::Tableau::try_new(num_qubits)?,
+        })
     }
 
     /// Samples a uniformly random Clifford operation over `num_qubits` qubits and
@@ -164,9 +171,14 @@ impl Tableau {
     /// ```
     #[must_use]
     pub fn random(num_qubits: usize) -> Self {
-        Self {
-            inner: stim_cxx::Tableau::random(num_qubits),
-        }
+        Self::try_random(num_qubits).expect("invalid tableau dimensions")
+    }
+
+    /// Like [`Self::random`], returning an error for unsupported dimensions.
+    pub fn try_random(num_qubits: usize) -> crate::Result<Self> {
+        Ok(Self {
+            inner: stim_cxx::Tableau::try_random(num_qubits)?,
+        })
     }
 
     /// Returns an iterator over all tableaux on `num_qubits` qubits.
@@ -194,37 +206,20 @@ impl Tableau {
     /// ```
     #[must_use]
     pub fn iter_all(num_qubits: usize, unsigned: bool) -> crate::TableauIterator {
-        crate::TableauIterator {
-            inner: stim_cxx::Tableau::iter_all(num_qubits, unsigned),
-        }
+        Self::try_iter_all(num_qubits, unsigned).expect("invalid tableau dimensions")
     }
 
-    /// Converts a circuit into an equivalent stabilizer tableau.
-    ///
-    /// This compiles the entire circuit down to a single tableau that describes the
-    /// net Clifford operation. The circuit must contain only Clifford gates; noise
-    /// operations, measurements, and resets will cause an error unless the corresponding
-    /// `ignore_*` flag is set to `true`, in which case those operations are skipped
-    /// over as if they were not present.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - The circuit contains noise operations and `ignore_noise` is `false`.
-    /// - The circuit contains measurement operations and `ignore_measurement` is `false`.
-    /// - The circuit contains reset operations and `ignore_reset` is `false`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// let circuit: stim::Circuit = "H 0\nCNOT 0 1".parse().unwrap();
-    /// let tableau = circuit.to_tableau(false, false, false).unwrap();
-    /// assert_eq!(tableau.num_qubits(), 2);
-    /// assert_eq!(
-    ///     tableau.x_output(0),
-    ///     "+Z_".parse::<stim::PauliString>().unwrap(),
-    /// );
-    /// ```
+    /// Like [`Self::iter_all`], returning an error for 31 or more qubits because
+    /// Stim 1.16 counts the iterator's bit strings using a signed 32-bit shift.
+    pub fn try_iter_all(
+        num_qubits: usize,
+        unsigned: bool,
+    ) -> crate::Result<crate::TableauIterator> {
+        Ok(crate::TableauIterator {
+            inner: stim_cxx::Tableau::try_iter_all(num_qubits, unsigned)?,
+        })
+    }
+
     /// Returns the tableau of a named Clifford gate known to Stim.
     ///
     /// Stim has a built-in library of common Clifford gates, including single-qubit
@@ -238,7 +233,7 @@ impl Tableau {
     ///
     /// # Errors
     ///
-    /// Returns an error if the given `name` does not correspond to a known gate.
+    /// Returns an error for unknown or non-unitary gates.
     ///
     /// # Examples
     ///
@@ -270,18 +265,13 @@ impl Tableau {
     /// tableau of a Clifford operation that, when applied to the all-zeros state,
     /// produces the given state. The state vector can be unnormalized.
     ///
-    /// The `endian` parameter controls how qubit indices map to state-vector offsets:
-    /// - `"little"`: higher-index qubits correspond to larger changes in the state
-    ///   index (qubit 0 is the least significant bit).
-    /// - `"big"`: higher-index qubits correspond to smaller changes in the state
-    ///   index (qubit 0 is the most significant bit).
+    /// With [`crate::Endian::Little`], qubit 0 is the least significant bit
+    /// of each amplitude index. With [`crate::Endian::Big`], it is the most significant bit.
     ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - The state vector length is not a power of 2.
-    /// - The state vector does not correspond to a stabilizer state.
-    /// - The `endian` value is not `"little"` or `"big"`.
+    /// Returns an error for non-finite amplitudes, a length that is not a
+    /// power of two, or a vector that does not describe a stabilizer state.
     ///
     /// # Examples
     ///
@@ -312,7 +302,7 @@ impl Tableau {
             flat.push(amp.re);
             flat.push(amp.im);
         }
-        stim_cxx::Tableau::from_state_vector_data(flat, endian.as_str())
+        stim_cxx::Tableau::from_state_vector_data(&flat, endian.as_str())
             .map(|inner| Self { inner })
             .map_err(crate::StimError::from)
     }
@@ -327,21 +317,14 @@ impl Tableau {
     /// determined up to a global phase factor. For example, the square of `SQRT_X`'s
     /// unitary might correspond to `-X` rather than `+X` in the tableau representation.
     ///
-    /// The `endian` parameter controls how qubit indices map to matrix row/column
-    /// indices:
-    /// - `"little"`: higher-index qubits correspond to larger changes in row/col
-    ///   indices.
-    /// - `"big"`: higher-index qubits correspond to smaller changes in row/col
-    ///   indices.
-    ///
-    /// For an n-qubit operation, this method performs O(n·4ⁿ) work.
+    /// With [`crate::Endian::Little`], qubit 0 is the least significant bit
+    /// of each row and column index. With [`crate::Endian::Big`], it is the
+    /// most significant bit. For an n-qubit operation, this takes O(n·4ⁿ) work.
     ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - The matrix is not square.
-    /// - The matrix does not represent a Clifford operation.
-    /// - The `endian` value is not `"little"` or `"big"`.
+    /// Returns an error if the matrix has non-finite entries, is not square,
+    /// or does not describe a Clifford operation.
     ///
     /// # Examples
     ///
@@ -378,7 +361,7 @@ impl Tableau {
                 flat.push(cell.im);
             }
         }
-        stim_cxx::Tableau::from_unitary_matrix_data(flat, endian.as_str())
+        stim_cxx::Tableau::from_unitary_matrix_data(&flat, endian.as_str())
             .map(|inner| Self { inner })
             .map_err(crate::StimError::from)
     }
@@ -436,49 +419,25 @@ impl Tableau {
                 "Inconsistent x_signs/z_signs lengths",
             ));
         }
-        if x2x.nrows() != n
-            || x2x.ncols() != n
-            || x2z.nrows() != n
-            || x2z.ncols() != n
-            || z2x.nrows() != n
-            || z2x.ncols() != n
-            || z2z.nrows() != n
-            || z2z.ncols() != n
+        if [x2x, x2z, z2x, z2z]
+            .iter()
+            .any(|quadrant| quadrant.dim() != (n, n))
         {
             return Err(crate::StimError::new(
                 "tableau bit tables must all be square with side len(x_signs)",
             ));
         }
 
-        let xs = (0..n)
-            .map(|i| {
-                let body: String = (0..n)
-                    .map(|j| match (x2x[[i, j]], x2z[[i, j]]) {
-                        (false, false) => '_',
-                        (true, false) => 'X',
-                        (true, true) => 'Y',
-                        (false, true) => 'Z',
-                    })
-                    .collect();
-                crate::PauliString::from_real_sign_and_body(if x_signs[i] { -1 } else { 1 }, &body)
-            })
-            .collect::<Vec<_>>();
-
-        let zs = (0..n)
-            .map(|i| {
-                let body: String = (0..n)
-                    .map(|j| match (z2x[[i, j]], z2z[[i, j]]) {
-                        (false, false) => '_',
-                        (true, false) => 'X',
-                        (true, true) => 'Y',
-                        (false, true) => 'Z',
-                    })
-                    .collect();
-                crate::PauliString::from_real_sign_and_body(if z_signs[i] { -1 } else { 1 }, &body)
-            })
-            .collect::<Vec<_>>();
-
-        Self::from_conjugated_generators(&xs, &zs)
+        let inner = stim_cxx::Tableau::from_packed(
+            &pack_rows_array(x2x, n)?,
+            &pack_rows_array(x2z, n)?,
+            &pack_rows_array(z2x, n)?,
+            &pack_rows_array(z2z, n)?,
+            &crate::pack_bits(&contiguous_slice(x_signs)),
+            &crate::pack_bits(&contiguous_slice(z_signs)),
+            n,
+        )?;
+        Ok(Self { inner })
     }
 
     /// Builds a tableau from bit-packed boolean ndarray matrices.
@@ -491,8 +450,8 @@ impl Tableau {
     /// vectors have length `ceil(num_qubits / 8)`. The `num_qubits` parameter must be
     /// provided explicitly since it cannot be inferred from the packed dimensions alone.
     ///
-    /// Bit packing is useful when working with large tableaux where memory and
-    /// transfer overhead matter.
+    /// Row-major contiguous inputs are borrowed directly. Unused high bits in the final byte
+    /// of each row and sign vector are ignored.
     ///
     /// # Errors
     ///
@@ -508,14 +467,9 @@ impl Tableau {
         num_qubits: usize,
     ) -> crate::Result<Self> {
         let expected_row_bytes = num_qubits.div_ceil(8);
-        if x2x.nrows() != num_qubits
-            || x2x.ncols() != expected_row_bytes
-            || x2z.nrows() != num_qubits
-            || x2z.ncols() != expected_row_bytes
-            || z2x.nrows() != num_qubits
-            || z2x.ncols() != expected_row_bytes
-            || z2z.nrows() != num_qubits
-            || z2z.ncols() != expected_row_bytes
+        if [x2x, x2z, z2x, z2z]
+            .iter()
+            .any(|quadrant| quadrant.dim() != (num_qubits, expected_row_bytes))
         {
             return Err(crate::StimError::new(
                 "bit-packed tableau tables must have len(num_qubits) rows of len(ceil(num_qubits/8))",
@@ -526,38 +480,16 @@ impl Tableau {
                 "bit-packed tableau sign vectors must have len(ceil(num_qubits/8))",
             ));
         }
-
-        let unpack_row = |row: ArrayView1<'_, u8>| -> Array1<bool> {
-            Array1::from_iter((0..num_qubits).map(|k| ((row[k / 8] >> (k % 8)) & 1) != 0))
-        };
-        let unpack_signs = |packed: ArrayView1<'_, u8>| -> Array1<bool> {
-            Array1::from_iter((0..num_qubits).map(|k| ((packed[k / 8] >> (k % 8)) & 1) != 0))
-        };
-
-        let unpack_table = |table: ArrayView2<'_, u8>| -> Array2<bool> {
-            let mut bits = Vec::with_capacity(num_qubits * num_qubits);
-            for row in table.rows() {
-                bits.extend(unpack_row(row));
-            }
-            Array2::from_shape_vec((num_qubits, num_qubits), bits)
-                .expect("unpacked tableau arrays should be rectangular")
-        };
-
-        let x2x_u = unpack_table(x2x);
-        let x2z_u = unpack_table(x2z);
-        let z2x_u = unpack_table(z2x);
-        let z2z_u = unpack_table(z2z);
-        let x_signs_u = unpack_signs(x_signs);
-        let z_signs_u = unpack_signs(z_signs);
-
-        Self::from_ndarray(
-            x2x_u.view(),
-            x2z_u.view(),
-            z2x_u.view(),
-            z2z_u.view(),
-            x_signs_u.view(),
-            z_signs_u.view(),
-        )
+        let inner = stim_cxx::Tableau::from_packed(
+            &contiguous_slice(x2x),
+            &contiguous_slice(x2z),
+            &contiguous_slice(z2x),
+            &contiguous_slice(z2z),
+            &contiguous_slice(x_signs),
+            &contiguous_slice(z_signs),
+            num_qubits,
+        )?;
+        Ok(Self { inner })
     }
 
     /// Builds a tableau from explicit conjugated X and Z generators.
@@ -611,8 +543,8 @@ impl Tableau {
         zs: &[crate::PauliString],
     ) -> crate::Result<Self> {
         stim_cxx::Tableau::from_conjugated_generator_texts(
-            xs.iter().map(ToString::to_string).collect(),
-            zs.iter().map(ToString::to_string).collect(),
+            &xs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            &zs.iter().map(ToString::to_string).collect::<Vec<_>>(),
         )
         .map(|inner| Self { inner })
         .map_err(crate::StimError::from)
@@ -670,7 +602,10 @@ impl Tableau {
         allow_underconstrained: bool,
     ) -> crate::Result<Self> {
         stim_cxx::Tableau::from_stabilizer_texts(
-            stabilizers.iter().map(ToString::to_string).collect(),
+            &stabilizers
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
             allow_redundant,
             allow_underconstrained,
         )
@@ -754,7 +689,7 @@ impl Tableau {
     /// assert_eq!(t, stim::Tableau::from_named_gate("SWAP").unwrap());
     /// ```
     pub fn append(&mut self, gate: &Self, targets: &[usize]) -> crate::Result<()> {
-        Pin::new(&mut self.inner)
+        self.inner
             .append(&gate.inner, targets)
             .map_err(crate::StimError::from)
     }
@@ -786,7 +721,7 @@ impl Tableau {
     /// assert_eq!(t, stim::Tableau::from_named_gate("SQRT_Y_DAG").unwrap());
     /// ```
     pub fn prepend(&mut self, gate: &Self, targets: &[usize]) -> crate::Result<()> {
-        Pin::new(&mut self.inner)
+        self.inner
             .prepend(&gate.inner, targets)
             .map_err(crate::StimError::from)
     }
@@ -909,7 +844,9 @@ impl Tableau {
     /// assert_eq!(s_dag.x_sign(0).unwrap(), -1);  // S†: X → -Y
     /// ```
     pub fn x_sign(&self, target: usize) -> crate::Result<i32> {
-        self.inner.x_sign(target).map_err(crate::StimError::from)
+        self.inner
+            .sign(PauliAxis::X, target)
+            .map_err(crate::StimError::from)
     }
 
     /// Returns just the sign of the result of conjugating a Y generator.
@@ -935,7 +872,9 @@ impl Tableau {
     /// assert_eq!(s_dag.y_sign(0).unwrap(), 1);   // S†: Y → +Y (via X→-Y, Z→Z)
     /// ```
     pub fn y_sign(&self, target: usize) -> crate::Result<i32> {
-        self.inner.y_sign(target).map_err(crate::StimError::from)
+        self.inner
+            .sign(PauliAxis::Y, target)
+            .map_err(crate::StimError::from)
     }
 
     /// Returns just the sign of the result of conjugating a Z generator.
@@ -958,7 +897,9 @@ impl Tableau {
     /// assert_eq!(sqrt_x_dag.z_sign(0).unwrap(), 1); // √X†: Z → +Y
     /// ```
     pub fn z_sign(&self, target: usize) -> crate::Result<i32> {
-        self.inner.z_sign(target).map_err(crate::StimError::from)
+        self.inner
+            .sign(PauliAxis::Z, target)
+            .map_err(crate::StimError::from)
     }
 
     /// Returns the Pauli code of a single entry in the X output, in constant time.
@@ -986,7 +927,7 @@ impl Tableau {
     /// ```
     pub fn x_output_pauli(&self, input_index: usize, output_index: usize) -> crate::Result<u8> {
         self.inner
-            .x_output_pauli(input_index, output_index)
+            .output_pauli(PauliAxis::X, input_index, output_index, false)
             .map_err(crate::StimError::from)
     }
 
@@ -1013,7 +954,7 @@ impl Tableau {
     /// ```
     pub fn y_output_pauli(&self, input_index: usize, output_index: usize) -> crate::Result<u8> {
         self.inner
-            .y_output_pauli(input_index, output_index)
+            .output_pauli(PauliAxis::Y, input_index, output_index, false)
             .map_err(crate::StimError::from)
     }
 
@@ -1043,7 +984,7 @@ impl Tableau {
     /// ```
     pub fn z_output_pauli(&self, input_index: usize, output_index: usize) -> crate::Result<u8> {
         self.inner
-            .z_output_pauli(input_index, output_index)
+            .output_pauli(PauliAxis::Z, input_index, output_index, false)
             .map_err(crate::StimError::from)
     }
 
@@ -1065,7 +1006,7 @@ impl Tableau {
         output_index: usize,
     ) -> crate::Result<u8> {
         self.inner
-            .inverse_x_output_pauli(input_index, output_index)
+            .output_pauli(PauliAxis::X, input_index, output_index, true)
             .map_err(crate::StimError::from)
     }
 
@@ -1087,7 +1028,7 @@ impl Tableau {
         output_index: usize,
     ) -> crate::Result<u8> {
         self.inner
-            .inverse_y_output_pauli(input_index, output_index)
+            .output_pauli(PauliAxis::Y, input_index, output_index, true)
             .map_err(crate::StimError::from)
     }
 
@@ -1109,7 +1050,7 @@ impl Tableau {
         output_index: usize,
     ) -> crate::Result<u8> {
         self.inner
-            .inverse_z_output_pauli(input_index, output_index)
+            .output_pauli(PauliAxis::Z, input_index, output_index, true)
             .map_err(crate::StimError::from)
     }
 
@@ -1135,10 +1076,18 @@ impl Tableau {
     /// ```
     #[must_use]
     pub fn x_output(&self, target: usize) -> crate::PauliString {
-        crate::PauliString {
-            inner: self.inner.x_output(target),
-            imag: false,
-        }
+        self.try_x_output(target)
+            .expect("tableau target out of range")
+    }
+
+    /// Like [`Self::x_output`], returning an error if `target >= self.len()`.
+    pub fn try_x_output(&self, target: usize) -> crate::Result<crate::PauliString> {
+        Ok(crate::PauliString::from_real(self.inner.output(
+            PauliAxis::X,
+            target,
+            false,
+            false,
+        )?))
     }
 
     /// Returns the full Pauli string result of conjugating a Y generator by the
@@ -1161,10 +1110,18 @@ impl Tableau {
     /// ```
     #[must_use]
     pub fn y_output(&self, target: usize) -> crate::PauliString {
-        crate::PauliString {
-            inner: self.inner.y_output(target),
-            imag: false,
-        }
+        self.try_y_output(target)
+            .expect("tableau target out of range")
+    }
+
+    /// Like [`Self::y_output`], returning an error if `target >= self.len()`.
+    pub fn try_y_output(&self, target: usize) -> crate::Result<crate::PauliString> {
+        Ok(crate::PauliString::from_real(self.inner.output(
+            PauliAxis::Y,
+            target,
+            false,
+            false,
+        )?))
     }
 
     /// Returns the full Pauli string result of conjugating a Z generator by the
@@ -1188,10 +1145,18 @@ impl Tableau {
     /// ```
     #[must_use]
     pub fn z_output(&self, target: usize) -> crate::PauliString {
-        crate::PauliString {
-            inner: self.inner.z_output(target),
-            imag: false,
-        }
+        self.try_z_output(target)
+            .expect("tableau target out of range")
+    }
+
+    /// Like [`Self::z_output`], returning an error if `target >= self.len()`.
+    pub fn try_z_output(&self, target: usize) -> crate::Result<crate::PauliString> {
+        Ok(crate::PauliString::from_real(self.inner.output(
+            PauliAxis::Z,
+            target,
+            false,
+            false,
+        )?))
     }
 
     /// Conjugates a single-qubit X Pauli generator by the inverse of the tableau,
@@ -1206,10 +1171,22 @@ impl Tableau {
     /// saving the O(n²) sign computation.
     #[must_use]
     pub fn inverse_x_output(&self, target: usize, unsigned: bool) -> crate::PauliString {
-        crate::PauliString {
-            inner: self.inner.inverse_x_output(target, unsigned),
-            imag: false,
-        }
+        self.try_inverse_x_output(target, unsigned)
+            .expect("tableau target out of range")
+    }
+
+    /// Like [`Self::inverse_x_output`], returning an error if `target >= self.len()`.
+    pub fn try_inverse_x_output(
+        &self,
+        target: usize,
+        unsigned: bool,
+    ) -> crate::Result<crate::PauliString> {
+        Ok(crate::PauliString::from_real(self.inner.output(
+            PauliAxis::X,
+            target,
+            true,
+            unsigned,
+        )?))
     }
 
     /// Conjugates a single-qubit Y Pauli generator by the inverse of the tableau,
@@ -1222,10 +1199,22 @@ impl Tableau {
     /// When `unsigned` is `true`, the sign of the result is forced to positive.
     #[must_use]
     pub fn inverse_y_output(&self, target: usize, unsigned: bool) -> crate::PauliString {
-        crate::PauliString {
-            inner: self.inner.inverse_y_output(target, unsigned),
-            imag: false,
-        }
+        self.try_inverse_y_output(target, unsigned)
+            .expect("tableau target out of range")
+    }
+
+    /// Like [`Self::inverse_y_output`], returning an error if `target >= self.len()`.
+    pub fn try_inverse_y_output(
+        &self,
+        target: usize,
+        unsigned: bool,
+    ) -> crate::Result<crate::PauliString> {
+        Ok(crate::PauliString::from_real(self.inner.output(
+            PauliAxis::Y,
+            target,
+            true,
+            unsigned,
+        )?))
     }
 
     /// Conjugates a single-qubit Z Pauli generator by the inverse of the tableau,
@@ -1238,10 +1227,22 @@ impl Tableau {
     /// When `unsigned` is `true`, the sign of the result is forced to positive.
     #[must_use]
     pub fn inverse_z_output(&self, target: usize, unsigned: bool) -> crate::PauliString {
-        crate::PauliString {
-            inner: self.inner.inverse_z_output(target, unsigned),
-            imag: false,
-        }
+        self.try_inverse_z_output(target, unsigned)
+            .expect("tableau target out of range")
+    }
+
+    /// Like [`Self::inverse_z_output`], returning an error if `target >= self.len()`.
+    pub fn try_inverse_z_output(
+        &self,
+        target: usize,
+        unsigned: bool,
+    ) -> crate::Result<crate::PauliString> {
+        Ok(crate::PauliString::from_real(self.inner.output(
+            PauliAxis::Z,
+            target,
+            true,
+            unsigned,
+        )?))
     }
 
     /// Conjugates a Pauli string by the tableau's Clifford operation.
@@ -1259,8 +1260,8 @@ impl Tableau {
     ///
     /// So measuring P before C is equivalent to measuring Q after C.
     ///
-    /// The Pauli string may have fewer qubits than the tableau (it is implicitly
-    /// padded with identity), or the same number.
+    /// The Pauli string and tableau must have the same length. Use
+    /// [`Self::try_conjugate`] to handle unequal lengths.
     ///
     /// # Examples
     ///
@@ -1287,10 +1288,19 @@ impl Tableau {
     /// ```
     #[must_use]
     pub fn conjugate(&self, pauli_string: &crate::PauliString) -> crate::PauliString {
-        crate::PauliString {
-            inner: self.inner.conjugate_pauli_string(&pauli_string.inner),
+        self.try_conjugate(pauli_string)
+            .expect("mismatched tableau and Pauli sizes")
+    }
+
+    /// Conjugates a Pauli string, reporting a length mismatch as an error.
+    pub fn try_conjugate(
+        &self,
+        pauli_string: &crate::PauliString,
+    ) -> crate::Result<crate::PauliString> {
+        Ok(crate::PauliString {
+            inner: self.inner.try_conjugate_pauli_string(&pauli_string.inner)?,
             imag: pauli_string.imag,
-        }
+        })
     }
 
     /// Alias of [`conjugate`](Self::conjugate).
@@ -1348,11 +1358,12 @@ impl Tableau {
     /// );
     /// ```
     pub fn to_stabilizers(&self, canonicalize: bool) -> crate::Result<Vec<crate::PauliString>> {
-        self.inner
-            .to_stabilizer_texts(canonicalize)
+        Ok(self
+            .inner
+            .to_stabilizers(canonicalize)?
             .into_iter()
-            .map(|text| text.parse::<crate::PauliString>())
-            .collect()
+            .map(crate::PauliString::from_real)
+            .collect())
     }
 
     /// Converts the tableau into a circuit using the default decomposition method.
@@ -1375,33 +1386,40 @@ impl Tableau {
     pub fn to_pauli_string(&self) -> crate::Result<crate::PauliString> {
         self.inner
             .to_pauli_string()
-            .map(|inner| crate::PauliString { inner, imag: false })
+            .map(crate::PauliString::from_real)
             .map_err(crate::StimError::from)
     }
 
     /// Converts the tableau into a unitary matrix.
     pub fn to_unitary_matrix(&self, endian: crate::Endian) -> Vec<Vec<crate::Complex32>> {
-        let flat = self
-            .inner
-            .to_unitary_matrix_data(endian.as_str())
-            .expect("typed endian should be accepted by stim-cxx");
-        let n = 1usize << self.num_qubits();
-        assert_eq!(
-            flat.len(),
-            n * n * 2,
-            "unexpected flat unitary matrix size from stim-cxx"
-        );
-        let mut result = vec![vec![crate::Complex32::new(0.0, 0.0); n]; n];
-        for (row_index, row) in result.iter_mut().enumerate() {
-            for (col_index, cell) in row.iter_mut().enumerate() {
-                let k = (row_index * n + col_index) * 2;
-                *cell = crate::Complex32::new(flat[k], flat[k + 1]);
-            }
-        }
-        result
+        self.try_to_unitary_matrix(endian)
+            .expect("cannot build dense unitary matrix")
     }
 
-    /// Exports the tableau into unpacked boolean matrices.
+    /// Fallible dense conversion. At most 15 qubits fit the native index range.
+    /// Memory use grows exponentially, even below this limit.
+    pub fn try_to_unitary_matrix(
+        &self,
+        endian: crate::Endian,
+    ) -> crate::Result<Vec<Vec<crate::Complex32>>> {
+        let flat = self.to_unitary_matrix_flat(endian)?;
+        Ok(flat
+            .chunks_exact(1usize << self.num_qubits())
+            .map(<[_]>::to_vec)
+            .collect())
+    }
+
+    pub(crate) fn to_unitary_matrix_flat(
+        &self,
+        endian: crate::Endian,
+    ) -> crate::Result<Vec<crate::Complex32>> {
+        Ok(crate::common::decode_complex(
+            &self.inner.to_unitary_matrix_data(endian.as_str())?,
+        ))
+    }
+
+    /// Exports the four boolean quadrants and two sign vectors in the order
+    /// accepted by [`Self::from_ndarray`].
     ///
     /// # Examples
     ///
@@ -1416,59 +1434,38 @@ impl Tableau {
     /// assert_eq!(z_signs, ndarray::array![false, false]);
     /// ```
     pub fn to_ndarray(&self) -> crate::Result<TableauNumpyBool> {
-        let n = self.len();
-        let mut x2x = Array2::from_elem((n, n), false);
-        let mut x2z = Array2::from_elem((n, n), false);
-        let mut z2x = Array2::from_elem((n, n), false);
-        let mut z2z = Array2::from_elem((n, n), false);
-        let mut x_signs = Array1::from_elem(n, false);
-        let mut z_signs = Array1::from_elem(n, false);
-
-        for i in 0..n {
-            x_signs[i] = self.x_sign(i)? < 0;
-            z_signs[i] = self.z_sign(i)? < 0;
-            for j in 0..n {
-                let xp = self.x_output_pauli(i, j)?;
-                x2x[[i, j]] = matches!(xp, 1 | 2);
-                x2z[[i, j]] = matches!(xp, 2 | 3);
-                let zp = self.z_output_pauli(i, j)?;
-                z2x[[i, j]] = matches!(zp, 1 | 2);
-                z2z[[i, j]] = matches!(zp, 2 | 3);
-            }
+        let data = self.inner.to_packed()?;
+        let n = data.num_qubits;
+        if n.checked_mul(n).is_none_or(|len| len > isize::MAX as usize) {
+            return Err(crate::StimError::new("tableau array dimensions overflow"));
         }
-        Ok((x2x, x2z, z2x, z2z, x_signs, z_signs))
+        let unpack = |bytes: Vec<u8>| unpack_rows_array(&bytes, n, n);
+        Ok((
+            unpack(data.x2x),
+            unpack(data.x2z),
+            unpack(data.z2x),
+            unpack(data.z2z),
+            crate::unpack_bits(&data.x_signs, n).into(),
+            crate::unpack_bits(&data.z_signs, n).into(),
+        ))
     }
 
-    /// Exports the tableau into bit-packed matrices.
+    /// Exports the four quadrants and two sign vectors in the same order as
+    /// [`Self::to_ndarray`]. Rows are packed low-bit first, with zero padding.
     pub fn to_ndarray_bit_packed(&self) -> crate::Result<TableauNumpyPacked> {
-        let (x2x, x2z, z2x, z2z, x_signs, z_signs) = self.to_ndarray()?;
-        let pack_matrix = |table: &Array2<bool>| -> Array2<u8> {
-            let row_bytes = table.ncols().div_ceil(8);
-            let packed_rows = table
-                .rows()
-                .into_iter()
-                .flat_map(|row| {
-                    crate::pack_bits(row.as_slice().expect("tableau rows are contiguous"))
-                })
-                .collect::<Vec<_>>();
-            Array2::from_shape_vec((table.nrows(), row_bytes), packed_rows)
-                .expect("packed tableau arrays should be rectangular")
+        let data = self.inner.to_packed()?;
+        let n = data.num_qubits;
+        let matrix = |bytes| {
+            Array2::from_shape_vec((n, n.div_ceil(8)), bytes)
+                .map_err(|_| crate::StimError::new("invalid packed tableau shape"))
         };
         Ok((
-            pack_matrix(&x2x),
-            pack_matrix(&x2z),
-            pack_matrix(&z2x),
-            pack_matrix(&z2z),
-            Array1::from_vec(crate::pack_bits(
-                x_signs
-                    .as_slice()
-                    .expect("tableau sign arrays are contiguous"),
-            )),
-            Array1::from_vec(crate::pack_bits(
-                z_signs
-                    .as_slice()
-                    .expect("tableau sign arrays are contiguous"),
-            )),
+            matrix(data.x2x)?,
+            matrix(data.x2z)?,
+            matrix(data.z2x)?,
+            matrix(data.z2z)?,
+            data.x_signs.into(),
+            data.z_signs.into(),
         ))
     }
 
@@ -1487,18 +1484,32 @@ impl Tableau {
     /// );
     /// ```
     pub fn to_state_vector(&self, endian: crate::Endian) -> Vec<crate::Complex32> {
-        let flat = self
-            .inner
-            .to_state_vector_data(endian.as_str())
-            .expect("typed endian should be accepted by stim-cxx");
-        assert_eq!(
-            flat.len() % 2,
-            0,
-            "unexpected flat state vector size from stim-cxx"
-        );
-        flat.chunks_exact(2)
-            .map(|pair| crate::Complex32::new(pair[0], pair[1]))
-            .collect()
+        self.try_to_state_vector(endian)
+            .expect("cannot build dense state vector")
+    }
+
+    /// Returns the direct sum of two tableaus, checking the combined dimensions.
+    pub fn try_add(&self, other: &Self) -> crate::Result<Self> {
+        Ok(Self {
+            inner: self.inner.try_add(&other.inner)?,
+        })
+    }
+
+    /// Extends this tableau with independent qubits from another tableau.
+    pub fn try_add_assign(&mut self, other: &Self) -> crate::Result<()> {
+        self.inner.try_add_assign(&other.inner)?;
+        Ok(())
+    }
+
+    /// Fallible dense conversion. At most 30 qubits fit the native index range.
+    /// Memory use grows exponentially, even below this limit.
+    pub fn try_to_state_vector(
+        &self,
+        endian: crate::Endian,
+    ) -> crate::Result<Vec<crate::Complex32>> {
+        Ok(crate::common::decode_complex(
+            &self.inner.to_state_vector_data(endian.as_str())?,
+        ))
     }
 }
 
@@ -1518,15 +1529,14 @@ impl Add for Tableau {
     type Output = Self;
 
     fn add(self, rhs: Self) -> Self::Output {
-        Self {
-            inner: self.inner.add(&rhs.inner),
-        }
+        self.try_add(&rhs).expect("failed to concatenate tableaus")
     }
 }
 
 impl AddAssign for Tableau {
     fn add_assign(&mut self, rhs: Self) {
-        self.inner.add_assign(&rhs.inner);
+        self.try_add_assign(&rhs)
+            .expect("failed to concatenate tableaus");
     }
 }
 
@@ -1922,6 +1932,113 @@ mod tests {
 
         assert_eq!(tableau.pow(3), tableau.raised_to(3));
         assert_eq!(tableau.call(&pauli), tableau.conjugate(&pauli));
+    }
+
+    #[test]
+    fn tableau_array_round_trips_preserve_strides_and_ignore_padding() {
+        for n in [0usize, 9, 257] {
+            let mut t = Tableau::new(n);
+            if n != 0 {
+                t.append(&Tableau::from_named_gate("CX").unwrap(), &[n - 1, 0])
+                    .unwrap();
+                t.append(&Tableau::from_named_gate("Y").unwrap(), &[n - 1])
+                    .unwrap();
+            }
+
+            let (xx, xz, zx, zz, xs, zs) = t.to_ndarray().unwrap();
+            assert_eq!(xx.dim(), (n, n));
+            let from_bits = Tableau::from_ndarray(
+                xx.t().as_standard_layout().t(),
+                xz.view(),
+                zx.view(),
+                zz.view(),
+                xs.view(),
+                zs.view(),
+            )
+            .unwrap();
+            assert_eq!(from_bits, t);
+
+            let (mut xx, xz, zx, zz, mut xs, zs) = t.to_ndarray_bit_packed().unwrap();
+            assert_eq!(xx.dim(), (n, n.div_ceil(8)));
+            if n != 0 {
+                assert_eq!(xx[[n - 1, 0]], 1);
+                assert_eq!(xx[[n - 1, n / 8]], 1);
+                assert_eq!(xs[n / 8], 1);
+                xx[[0, n / 8]] |= 0xfe;
+                xs[n / 8] |= 0xfe;
+            }
+            let reversed = ndarray::Array1::from_iter(xs.iter().rev().copied());
+            let from_bytes = Tableau::from_ndarray_bit_packed(
+                xx.t().as_standard_layout().t(),
+                xz.view(),
+                zx.view(),
+                zz.view(),
+                reversed.slice(ndarray::s![..;-1]),
+                zs.view(),
+                n,
+            )
+            .unwrap();
+            assert_eq!(from_bytes, t);
+        }
+    }
+
+    #[test]
+    fn tableau_import_checks_commutation_across_simd_words() {
+        // A duplicate generator has the right weight but anticommutes with the wrong partner.
+        for n in [64, 129, 257] {
+            let (mut xx, xz, zx, zz, xs, zs) = Tableau::new(n).to_ndarray_bit_packed().unwrap();
+            xx.row_mut(n - 1).fill(0);
+            xx[[n - 1, 0]] = 1;
+            assert!(
+                Tableau::from_ndarray_bit_packed(
+                    xx.view(),
+                    xz.view(),
+                    zx.view(),
+                    zz.view(),
+                    xs.view(),
+                    zs.view(),
+                    n
+                )
+                .is_err()
+            );
+
+            let dense = Tableau::random(n);
+            let (xx, xz, zx, zz, xs, zs) = dense.to_ndarray_bit_packed().unwrap();
+            assert_eq!(
+                Tableau::from_ndarray_bit_packed(
+                    xx.view(),
+                    xz.view(),
+                    zx.view(),
+                    zz.view(),
+                    xs.view(),
+                    zs.view(),
+                    n
+                )
+                .unwrap(),
+                dense
+            );
+        }
+    }
+
+    #[test]
+    fn tableau_import_rejects_invalid_commutation_and_lengths() {
+        let zero = ndarray::array![[0u8]];
+        let signs = ndarray::array![0u8];
+        let err = Tableau::from_ndarray_bit_packed(
+            zero.view(),
+            zero.view(),
+            zero.view(),
+            zero.view(),
+            signs.view(),
+            signs.view(),
+            1,
+        )
+        .unwrap_err();
+        assert!(err.message().contains("Clifford"));
+        assert!(stim_cxx::Tableau::from_packed(&[1], &[0], &[0], &[1], &[], &[0], 1).is_err());
+        for n in [1, usize::MAX] {
+            assert!(stim_cxx::Tableau::from_packed(&[], &[], &[], &[], &[], &[], n).is_err());
+        }
     }
 
     #[test]

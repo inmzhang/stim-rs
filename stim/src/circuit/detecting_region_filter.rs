@@ -1,4 +1,6 @@
-use crate::{DemTarget, Result};
+use std::collections::BTreeMap;
+
+use crate::{DemTarget, Result, StimError};
 
 /// A filter that selects which detecting regions to return from a circuit
 /// analysis.
@@ -43,7 +45,8 @@ pub enum DetectingRegionFilter {
     /// detector or a logical observable).
     Target(DemTarget),
     /// Match detectors whose coordinate vector starts with the given
-    /// floating-point prefix.
+    /// floating-point prefix. NaN skips a position even if it is absent.
+    /// Infinite coordinates are invalid.
     ///
     /// For example, a prefix of `[1.0, 2.0]` matches any detector whose
     /// first two coordinates are `1.0` and `2.0`, regardless of how many
@@ -54,35 +57,37 @@ pub enum DetectingRegionFilter {
 }
 
 impl DetectingRegionFilter {
-    pub(crate) fn matching_targets(
-        &self,
-        num_detectors: u64,
-        num_observables: u64,
-        detector_coordinates: impl FnOnce() -> Result<std::collections::BTreeMap<u64, Vec<f64>>>,
-    ) -> Result<Vec<DemTarget>> {
+    pub(crate) fn validate(&self) -> Result<()> {
         match self {
-            Self::AllDetectors => (0..num_detectors)
-                .map(DemTarget::relative_detector_id)
-                .collect(),
-            Self::AllObservables => (0..num_observables)
-                .map(DemTarget::logical_observable_id)
-                .collect(),
-            Self::Target(target) => Ok(vec![*target]),
+            Self::Target(target) if target.is_separator() => Err(StimError::new(
+                "a separator cannot select a detecting region",
+            )),
+            Self::DetectorCoordinatePrefix(prefix) if prefix.iter().any(|x| x.is_infinite()) => {
+                Err(StimError::new("coordinate prefixes must be finite or NaN"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn append_matching_targets(
+        &self,
+        coordinates: &BTreeMap<u64, Vec<f64>>,
+        targets: &mut Vec<String>,
+    ) {
+        match self {
+            Self::AllDetectors => targets.push("D".into()),
+            Self::AllObservables => targets.push("L".into()),
+            Self::Target(target) => targets.push(target.to_string()),
             Self::DetectorCoordinatePrefix(prefix) => {
-                detector_coordinates().map(|coords| {
-                    coords
-                        .into_iter()
-                        .filter_map(|(index, candidate)| {
-                            if candidate.starts_with(prefix) {
-                                Some(DemTarget::relative_detector_id(index).expect(
-                                    "detector ids from existing coordinates should be valid",
-                                ))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                })
+                for (index, coords) in coordinates {
+                    if prefix
+                        .iter()
+                        .enumerate()
+                        .all(|(k, p)| p.is_nan() || coords.get(k) == Some(p))
+                    {
+                        targets.push(format!("D{index}"));
+                    }
+                }
             }
         }
     }
@@ -94,17 +99,11 @@ mod tests {
 
     #[test]
     fn coordinate_prefix_filter_skips_non_matching_detectors() {
-        let matches = DetectingRegionFilter::DetectorCoordinatePrefix(vec![1.0, 2.0])
-            .matching_targets(3, 0, || {
-                Ok(std::collections::BTreeMap::from([
-                    (0, vec![1.0, 2.0]),
-                    (1, vec![1.0, 3.0]),
-                ]))
-            })
-            .unwrap();
-        assert_eq!(
-            matches,
-            vec![crate::DemTarget::relative_detector_id(0).unwrap()]
+        let mut matches = Vec::new();
+        DetectingRegionFilter::DetectorCoordinatePrefix(vec![1., 2.]).append_matching_targets(
+            &std::collections::BTreeMap::from([(0, vec![1., 2.]), (1, vec![1., 3.])]),
+            &mut matches,
         );
+        assert_eq!(matches, ["D0"]);
     }
 }

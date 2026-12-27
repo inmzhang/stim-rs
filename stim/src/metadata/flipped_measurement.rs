@@ -94,18 +94,12 @@ impl FlippedMeasurement {
     }
 
     fn fmt_repr(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(
-            "stim::FlippedMeasurement(
-    record_index=",
-        )?;
+        f.write_str("stim::FlippedMeasurement(\n    record_index=")?;
         match self.record_index {
             Some(record_index) => write!(f, "{record_index}")?,
             None => f.write_str("None")?,
         }
-        f.write_str(
-            ",
-    observable=(",
-        )?;
+        f.write_str(",\n    observable=(")?;
         for target in &self.observable {
             write!(
                 f,
@@ -114,10 +108,7 @@ impl FlippedMeasurement {
                 target.coords()
             )?;
         }
-        f.write_str(
-            "),
-)",
-        )
+        f.write_str("),\n)")
     }
 }
 

@@ -144,15 +144,15 @@ impl CircuitErrorLocationStackFrame {
 
 impl Display for CircuitErrorLocationStackFrame {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(
+        writeln!(f, "stim::CircuitErrorLocationStackFrame(")?;
+        writeln!(f, "    instruction_offset={},", self.instruction_offset)?;
+        writeln!(f, "    iteration_index={},", self.iteration_index)?;
+        writeln!(
             f,
-            "stim::CircuitErrorLocationStackFrame(
-    instruction_offset={},
-    iteration_index={},
-    instruction_repetitions_arg={},
-)",
-            self.instruction_offset, self.iteration_index, self.instruction_repetitions_arg
-        )
+            "    instruction_repetitions_arg={},",
+            self.instruction_repetitions_arg
+        )?;
+        f.write_str(")")
     }
 }
 

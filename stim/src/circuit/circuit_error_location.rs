@@ -224,20 +224,14 @@ impl CircuitErrorLocation {
 
 impl Display for CircuitErrorLocation {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(
-            "CircuitErrorLocation {
-",
-        )?;
+        writeln!(f, "CircuitErrorLocation {{")?;
         if !self.noise_tag.is_empty() {
             writeln!(f, "    noise_tag: {}", self.noise_tag)?;
         }
         if !self.flipped_pauli_product.is_empty() {
             f.write_str("    flipped_pauli_product: ")?;
             write_gate_target_product(f, &self.flipped_pauli_product)?;
-            f.write_str(
-                "
-",
-            )?;
+            writeln!(f)?;
         }
         if let Some(flipped_measurement) = &self.flipped_measurement {
             if let Some(record_index) = flipped_measurement.record_index() {
@@ -246,17 +240,11 @@ impl Display for CircuitErrorLocation {
             if !flipped_measurement.observable().is_empty() {
                 f.write_str("    flipped_measurement.observable: ")?;
                 write_gate_target_product(f, flipped_measurement.observable())?;
-                f.write_str(
-                    "
-",
-                )?;
+                writeln!(f)?;
             }
         }
 
-        f.write_str(
-            "    Circuit location stack trace:
-",
-        )?;
+        writeln!(f, "    Circuit location stack trace:")?;
         writeln!(f, "        (after {} TICKs)", self.tick_offset)?;
         for (index, frame) in self.stack_frames.iter().enumerate() {
             if index > 0 {
@@ -269,7 +257,7 @@ impl Display for CircuitErrorLocation {
             write!(
                 f,
                 "        at instruction #{}",
-                frame.instruction_offset() + 1
+                frame.instruction_offset().saturating_add(1)
             )?;
             if index + 1 < self.stack_frames.len() {
                 write!(
@@ -281,39 +269,25 @@ impl Display for CircuitErrorLocation {
                 write!(f, " ({})", self.instruction_targets.gate())?;
             }
             if index > 0 {
-                f.write_str(
-                    " in the REPEAT block
-",
-                )?;
+                writeln!(f, " in the REPEAT block")?;
             } else {
-                f.write_str(
-                    " in the circuit
-",
-                )?;
+                writeln!(f, " in the circuit")?;
             }
         }
-        if self.instruction_targets.target_range_start() + 1
-            == self.instruction_targets.target_range_end()
-        {
-            writeln!(
-                f,
-                "        at target #{} of the instruction",
-                self.instruction_targets.target_range_start() + 1
-            )?;
+        let start = self
+            .instruction_targets
+            .target_range_start()
+            .saturating_add(1);
+        if start == self.instruction_targets.target_range_end() {
+            writeln!(f, "        at target #{start} of the instruction")?;
         } else {
             writeln!(
                 f,
-                "        at targets #{} to #{} of the instruction",
-                self.instruction_targets.target_range_start() + 1,
+                "        at targets #{start} to #{} of the instruction",
                 self.instruction_targets.target_range_end()
             )?;
         }
-        write!(
-            f,
-            "        resolving to {}
-}}",
-            self.instruction_targets
-        )
+        write!(f, "        resolving to {}\n}}", self.instruction_targets)
     }
 }
 
@@ -334,9 +308,13 @@ fn write_gate_target_product(
     f: &mut Formatter<'_>,
     product: &[GateTargetWithCoords],
 ) -> fmt::Result {
-    for (index, target) in product.iter().enumerate() {
-        if index > 0 && !target.gate_target().is_combiner() {
-            f.write_str(" ")?;
+    for (index, target) in product
+        .iter()
+        .filter(|t| !t.gate_target().is_combiner())
+        .enumerate()
+    {
+        if index > 0 {
+            f.write_str("*")?;
         }
         write!(f, "{target}")?;
     }
@@ -555,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn display_inserts_spaces_between_non_combiner_targets() {
+    fn display_joins_pauli_product_terms_with_stars() {
         let location = CircuitErrorLocation::new(
             0,
             vec![
@@ -568,6 +546,10 @@ mod tests {
             "",
         );
 
-        assert!(location.to_string().contains("X0 Z1"));
+        assert!(
+            location
+                .to_string()
+                .contains("flipped_pauli_product: X0*Z1")
+        );
     }
 }

@@ -12,8 +12,8 @@ use std::ops::{Add, AddAssign, Index, Mul, MulAssign};
 use std::path::Path;
 use std::str::FromStr;
 
-use crate::common::parse::coordinate_entries_to_map;
-use crate::common::slicing::{compute_slice_indices, normalize_index};
+use crate::common::parse::{coordinate_entries_to_map, detector_indices};
+use crate::common::slicing::{TopLevelItems, normalize_index, slice_bounds};
 use crate::{DemSampler, Result, SatProblemFormat, StimError};
 
 pub use dem_append_operation::DemAppendOperation;
@@ -55,7 +55,10 @@ impl FromStr for DetectorErrorModelDiagramType {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s {
             "matchgraph-svg" | "match-graph-svg" => Ok(Self::MatchGraphSvg),
-            "matchgraph-svg-html" | "match-graph-svg-html" => Ok(Self::MatchGraphSvgHtml),
+            "matchgraph-svg-html"
+            | "match-graph-svg-html"
+            | "matchgraph-html"
+            | "match-graph-html" => Ok(Self::MatchGraphSvgHtml),
             "matchgraph-3d" | "match-graph-3d" => Ok(Self::MatchGraph3d),
             "matchgraph-3d-html" | "match-graph-3d-html" => Ok(Self::MatchGraph3dHtml),
             _ => Err(StimError::new(format!(
@@ -120,7 +123,7 @@ impl FromStr for DetectorErrorModelDiagramType {
 /// ```
 pub struct DetectorErrorModel {
     pub(crate) inner: stim_cxx::DetectorErrorModel,
-    item_cache: OnceCell<Vec<DemItem>>,
+    item_cache: OnceCell<Vec<OnceCell<Box<DemItem>>>>,
 }
 
 impl DetectorErrorModel {
@@ -185,7 +188,9 @@ impl DetectorErrorModel {
     /// ```
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.item_cache
+            .get()
+            .map_or_else(|| self.inner.len(), Vec::len)
     }
 
     /// Returns whether the detector error model contains no instructions.
@@ -194,7 +199,7 @@ impl DetectorErrorModel {
     ///
     /// ```
     /// assert!(stim::DetectorErrorModel::new().is_empty());
-    /// assert!("error(0.1) D0".parse::<stim::DetectorErrorModel>().unwrap().is_empty() == false);
+    /// assert!(!"error(0.1) D0".parse::<stim::DetectorErrorModel>().unwrap().is_empty());
     /// ```
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -339,14 +344,6 @@ impl DetectorErrorModel {
         fs::write(path, format!("{self}\n")).map_err(|error| StimError::new(error.to_string()))
     }
 
-    /// Returns an independent owned copy of the detector error model.
-    ///
-    /// The copy has identical contents but is a separate allocation, so
-    /// mutating one will not affect the other. This is equivalent to
-    /// [`Clone::clone`].
-    ///
-    /// # Examples
-    ///
     /// Checks whether two detector error models are approximately equal,
     /// using an absolute tolerance on numeric arguments such as probabilities.
     ///
@@ -427,7 +424,18 @@ impl DetectorErrorModel {
     /// ```
     #[must_use]
     pub fn flattened(&self) -> Self {
-        Self::from_inner(self.inner.flattened())
+        self.try_flattened()
+            .expect("failed to flatten detector error model")
+    }
+
+    /// Expands repeats and resolves detector offsets, reporting overflow.
+    pub fn try_flattened(&self) -> Result<Self> {
+        Ok(Self::from_inner(self.inner.try_flattened()?))
+    }
+
+    /// Repeats this model, reporting counts too large for the platform.
+    pub fn try_repeat(&self, repetitions: u64) -> Result<Self> {
+        Ok(Self::from_inner(self.inner.try_repeat(repetitions)?))
     }
 
     /// Creates an equivalent detector error model with error probabilities
@@ -462,8 +470,7 @@ impl DetectorErrorModel {
         Self::from_inner(self.inner.rounded(digits))
     }
 
-    /// Compiles a [`DemSampler`] for the detector error model, seeded from
-    /// system entropy.
+    /// Compiles a [`DemSampler`] for the detector error model with seed zero.
     ///
     /// The returned sampler can efficiently generate batches of detection event
     /// samples and observable flip samples directly from the error model,
@@ -472,9 +479,8 @@ impl DetectorErrorModel {
     /// each error mechanism with its stated probability, then computes which
     /// detectors and observables are flipped.
     ///
-    /// Because the seed is drawn from system entropy, results are
-    /// non-deterministic. Use [`compile_sampler_with_seed`](Self::compile_sampler_with_seed)
-    /// for reproducible sampling.
+    /// For an independent run, pass the result of [`crate::random_seed`] to
+    /// [`Self::compile_sampler_with_seed`].
     ///
     /// # Examples
     ///
@@ -522,6 +528,13 @@ impl DetectorErrorModel {
         DemSampler {
             inner: self.inner.compile_sampler_with_seed(seed),
         }
+    }
+
+    /// Compiles a seeded sampler and reports invalid model dimensions.
+    pub fn try_compile_sampler(&self, seed: u64) -> Result<DemSampler> {
+        Ok(DemSampler {
+            inner: self.inner.try_compile_sampler(seed)?,
+        })
     }
 
     /// Finds a minimum-weight set of graphlike errors that produces an
@@ -593,16 +606,18 @@ impl DetectorErrorModel {
     /// The output string can be fed to any maxSAT solver that accepts WDIMACS
     /// format (see <http://www.maxhs.org/docs/wdimacs.html>).
     ///
-    /// This is a convenience wrapper that calls
-    /// [`shortest_error_sat_problem_with_format`](Self::shortest_error_sat_problem_with_format)
-    /// with `"WDIMACS"`.
+    /// The default format is [`SatProblemFormat::Wdimacs`]. Use
+    /// [`Self::try_shortest_error_sat_problem`] to handle native conversion errors.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if the model cannot be converted to a SAT problem
-    /// (e.g. it contains no observables).
+    /// A model without observables or errors produces an unsatisfiable problem.
     pub fn shortest_error_sat_problem(&self) -> String {
-        self.shortest_error_sat_problem_with_format(SatProblemFormat::Wdimacs)
+        self.try_shortest_error_sat_problem()
+            .expect("failed to encode shortest-error SAT problem")
+    }
+
+    /// Returns the shortest-error problem in WDIMACS format or a native conversion error.
+    pub fn try_shortest_error_sat_problem(&self) -> Result<String> {
+        self.try_shortest_error_sat_problem_with_format(SatProblemFormat::Wdimacs)
     }
 
     /// Encodes the shortest-error search as a maxSAT problem in the specified
@@ -610,15 +625,19 @@ impl DetectorErrorModel {
     ///
     /// See [`shortest_error_sat_problem`](Self::shortest_error_sat_problem)
     /// for a description of the problem being encoded.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `format_name` is not a recognised format string, or
-    /// if the model cannot be converted to a SAT problem.
     pub fn shortest_error_sat_problem_with_format(&self, format_name: SatProblemFormat) -> String {
+        self.try_shortest_error_sat_problem_with_format(format_name)
+            .expect("failed to encode shortest-error SAT problem")
+    }
+
+    /// Encodes the shortest-error problem, reporting conversion errors.
+    pub fn try_shortest_error_sat_problem_with_format(
+        &self,
+        format_name: SatProblemFormat,
+    ) -> Result<String> {
         self.inner
             .shortest_error_sat_problem(format_name.as_str())
-            .expect("typed sat problem format should be accepted by stim-cxx")
+            .map_err(Into::into)
     }
 
     /// Encodes the likeliest-error search as a weighted partial maxSAT problem
@@ -640,7 +659,7 @@ impl DetectorErrorModel {
     ///
     /// This is a convenience wrapper that calls
     /// [`likeliest_error_sat_problem_with_options`](Self::likeliest_error_sat_problem_with_options)
-    /// with `quantization = 100` and `format_name = "WDIMACS"`.
+    /// with `quantization = 100` and [`SatProblemFormat::Wdimacs`].
     ///
     /// # Errors
     ///
@@ -658,14 +677,13 @@ impl DetectorErrorModel {
     /// quantization (the returned error set's likelihood will be closer to the
     /// true optimum) at the cost of potentially slower maxSAT solving.
     ///
-    /// `format_name` selects the output format. `"WDIMACS"` is the standard
-    /// weighted partial maxSAT format (see
-    /// <http://www.maxhs.org/docs/wdimacs.html>).
+    /// [`SatProblemFormat::Wdimacs`] selects the
+    /// [weighted partial maxSAT format](http://www.maxhs.org/docs/wdimacs.html).
     ///
     /// # Errors
     ///
-    /// Returns an error if `format_name` is not a recognised format string, or
-    /// if the model cannot be converted to a SAT problem.
+    /// Returns an error if `quantization` is less than one or if Stim cannot
+    /// convert the model to a SAT problem.
     ///
     /// # Examples
     ///
@@ -732,9 +750,7 @@ impl DetectorErrorModel {
         &self,
         only: Option<&[u64]>,
     ) -> Result<BTreeMap<u64, Vec<f64>>> {
-        let included = only
-            .map(std::borrow::ToOwned::to_owned)
-            .unwrap_or_else(|| (0..self.num_detectors()).collect());
+        let included = detector_indices(only, || self.num_detectors())?;
         self.inner
             .get_detector_coordinates(&included)
             .map(coordinate_entries_to_map)
@@ -743,24 +759,11 @@ impl DetectorErrorModel {
 
     /// Returns a diagram of the detector error model as a string.
     ///
-    /// The diagram visualises the decoding graph implied by the model.
-    /// Available diagram types are:
-    ///
-    /// - `"matchgraph-svg"` (or `"match-graph-svg"`): An SVG image of the
-    ///   decoding graph. Red lines are errors crossing a logical observable;
-    ///   blue lines are undecomposed hyper-errors.
-    /// - `"match-graph-svg-html"`: Same as `matchgraph-svg` but wrapped in a
-    ///   resizable HTML iframe.
-    /// - `"matchgraph-3d"`: A GLTF 3D model of the decoding graph. GLTF files
-    ///   can be opened in viewers such as
-    ///   <https://gltf-viewer.donmccurdy.com/>. Red lines are errors crossing
-    ///   a logical observable.
-    /// - `"matchgraph-3d-html"`: The 3D model embedded in an HTML page with an
-    ///   interactive THREE.js viewer.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `type_name` is not a recognized diagram type.
+    /// [`DetectorErrorModelDiagramType::MatchGraphSvg`] draws the decoding graph
+    /// with red edges for errors crossing a logical observable and blue edges
+    /// for undecomposed hyper-errors. [`DetectorErrorModelDiagramType::MatchGraph3d`]
+    /// produces a glTF model. The `Html` variants embed a viewer.
+    /// Use [`Self::try_diagram`] to handle rendering errors.
     ///
     /// # Examples
     ///
@@ -773,9 +776,13 @@ impl DetectorErrorModel {
     /// assert!(svg.contains("<svg"));
     /// ```
     pub fn diagram(&self, type_name: DetectorErrorModelDiagramType) -> String {
-        self.inner
-            .diagram(type_name.as_str())
-            .expect("typed detector error model diagram kind should be accepted by stim-cxx")
+        self.try_diagram(type_name)
+            .expect("failed to render detector error model diagram")
+    }
+
+    /// Renders a diagram, reporting native rendering errors.
+    pub fn try_diagram(&self, type_name: DetectorErrorModelDiagramType) -> Result<String> {
+        self.inner.diagram(type_name.as_str()).map_err(Into::into)
     }
 
     /// Appends a new detector error model instruction built from its
@@ -825,45 +832,36 @@ impl DetectorErrorModel {
         targets: impl IntoIterator<Item = impl Into<DemInstructionTarget>>,
         tag: &str,
     ) -> Result<()> {
-        let instruction = DemInstruction::new(instruction_type, parens_arguments, targets, tag)?;
-        self.append_dem_instruction(&instruction);
+        let args = parens_arguments.into_iter().collect::<Vec<_>>();
+        let targets = dem_instruction::encode_dem_targets(instruction_type, targets)?;
+        self.inner
+            .append_instruction(instruction_type.name(), &args, &targets, tag)?;
+        self.invalidate_item_cache();
         Ok(())
     }
 
     /// Appends an existing [`DemInstruction`] to the end of this model.
     ///
-    /// The instruction is serialized and re-parsed, so the appended
-    /// instruction is an independent copy.
+    /// Stim copies the instruction into the destination model.
     ///
     pub fn append_dem_instruction(&mut self, instruction: &DemInstruction) {
-        let raw_targets = instruction
-            .targets()
-            .iter()
-            .copied()
-            .map(|target| match target {
-                DemInstructionTarget::DemTarget(target) => target.raw_data(),
-                DemInstructionTarget::RelativeOffset(value) => value,
-            })
-            .collect::<Vec<_>>();
-        self.inner
-            .append_instruction(
-                instruction.r#type().name(),
-                instruction.args(),
-                &raw_targets,
-                instruction.tag(),
-            )
+        instruction
+            .append_to(&mut self.inner)
             .expect("validated DemInstruction should append without native validation failure");
         self.invalidate_item_cache();
     }
 
     /// Appends an existing [`DemRepeatBlock`] to the end of this model.
     ///
-    /// The repeat block is serialized and re-parsed, so the appended block is
-    /// an independent copy.
+    /// Stim copies the body and tag into the destination model.
     ///
     pub fn append_dem_repeat_block(&mut self, repeat_block: &DemRepeatBlock) {
         self.inner
-            .append_repeat_block(repeat_block.repeat_count(), &repeat_block.body().inner)
+            .append_repeat_block_with_tag(
+                repeat_block.repeat_count(),
+                &repeat_block.body().inner,
+                repeat_block.tag(),
+            )
             .expect("validated DemRepeatBlock should append without native validation failure");
         self.invalidate_item_cache();
     }
@@ -871,9 +869,7 @@ impl DetectorErrorModel {
     /// Appends all instructions from another [`DetectorErrorModel`] to the end
     /// of this model.
     ///
-    /// If the other model is empty, this is a no-op. The appended model is
-    /// serialized and re-parsed, so mutations to the source after appending
-    /// have no effect on this model.
+    /// If the other model is empty, this is a no-op. The destination owns an independent copy.
     ///
     pub fn append_detector_error_model(&mut self, model: &DetectorErrorModel) {
         if model.is_empty() {
@@ -953,7 +949,7 @@ impl DetectorErrorModel {
     pub fn get(&self, index: isize) -> Result<DemItem> {
         let normalized = normalize_index(index, self.len())
             .ok_or_else(|| StimError::new(format!("index {index} out of range")))?;
-        Ok(self.cached_top_level_items()[normalized].clone())
+        Ok(self[normalized].clone())
     }
 
     /// Returns a new detector error model containing a slice of top-level
@@ -964,8 +960,7 @@ impl DetectorErrorModel {
     ///
     /// # Errors
     ///
-    /// Returns an error if `step` is zero, or if the resulting text cannot be
-    /// parsed back into a valid model.
+    /// Returns an error if `step` is zero.
     ///
     /// # Examples
     ///
@@ -989,113 +984,58 @@ impl DetectorErrorModel {
         if step == 0 {
             return Err(StimError::new("slice step cannot be zero"));
         }
-        let len = self.len() as isize;
-        let indices = compute_slice_indices(len, start, stop, step);
-        if indices.is_empty() {
-            return Ok(Self::new());
-        }
-        let slice_start = indices[0];
-        let slice_step = if indices.len() >= 2 {
-            indices[1] - indices[0]
-        } else {
-            step
-        };
+        let (start, count) = slice_bounds(self.len() as isize, start, stop, step);
         Ok(Self::from_inner(self.inner.get_slice(
-            slice_start as i64,
-            slice_step as i64,
-            indices.len() as i64,
+            start as i64,
+            step as i64,
+            count as i64,
         )))
     }
 
-    fn top_level_items(&self) -> Result<Vec<DemItem>> {
-        Ok(self.cached_top_level_items().clone())
-    }
-
     fn top_level_item(&self, index: usize) -> DemItem {
-        Self::build_top_level_item(&self.inner, index)
-    }
-
-    fn build_top_level_item(inner: &stim_cxx::DetectorErrorModel, index: usize) -> DemItem {
-        let item = inner.top_level_item(index);
+        let item = self.inner.top_level_item(index);
         if item.is_repeat_block {
-            DemItem::RepeatBlock(
-                DemRepeatBlock::new(
-                    item.repeat_count,
-                    &Self::from_inner(inner.top_level_repeat_block_body(index)),
-                )
-                .expect("stim-cxx repeat block data should be valid"),
-            )
+            DemItem::RepeatBlock(DemRepeatBlock::from_native(
+                item.repeat_count,
+                Self::from_inner(self.inner.top_level_repeat_block_body(index)),
+                item.tag,
+            ))
         } else {
-            let targets: Vec<_> = if item.instruction_type == "shift_detectors" {
-                item.targets
-                    .into_iter()
-                    .map(DemInstructionTarget::from)
-                    .collect()
-            } else {
-                item.targets
-                    .into_iter()
-                    .map(|raw| DemInstructionTarget::from(DemTarget::from_raw_data(raw)))
-                    .collect()
-            };
-            DemItem::Instruction(
-                DemInstruction::new(
-                    DemInstructionType::from_name(&item.instruction_type)
-                        .expect("stim-cxx instruction type should be recognized"),
-                    item.args,
-                    targets,
-                    item.tag,
-                )
-                .expect("stim-cxx instruction data should be valid"),
-            )
+            DemItem::Instruction(DemInstruction::from_native(item))
         }
     }
 
-    fn cached_top_level_items(&self) -> &Vec<DemItem> {
-        self.item_cache.get_or_init(|| {
-            (0..self.len())
-                .map(|index| self.top_level_item(index))
-                .collect()
-        })
+    /// Visits top-level operations lazily, without expanding repeat blocks or filling the index cache.
+    pub fn iter(&self) -> TopLevelItems<&Self, DemItem> {
+        TopLevelItems::new(self, self.len(), |source, i| source.top_level_item(i))
     }
 }
 
 impl IntoIterator for DetectorErrorModel {
     type Item = DemItem;
-    type IntoIter = std::vec::IntoIter<DemItem>;
+    type IntoIter = TopLevelItems<Self, DemItem>;
 
     fn into_iter(self) -> Self::IntoIter {
         let len = self.len();
-        let Self { inner, item_cache } = self;
-        item_cache
-            .into_inner()
-            .unwrap_or_else(|| {
-                (0..len)
-                    .map(|index| Self::build_top_level_item(&inner, index))
-                    .collect()
-            })
-            .into_iter()
+        TopLevelItems::new(self, len, Self::top_level_item)
     }
 }
 
 impl IntoIterator for &DetectorErrorModel {
     type Item = DemItem;
-    type IntoIter = std::vec::IntoIter<DemItem>;
+    type IntoIter = TopLevelItems<Self, DemItem>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.top_level_items()
-            .expect("valid DetectorErrorModel values must iterate as valid top-level items")
-            .into_iter()
+        self.iter()
     }
 }
 
-impl IntoIterator for &mut DetectorErrorModel {
+impl<'a> IntoIterator for &'a mut DetectorErrorModel {
     type Item = DemItem;
-    type IntoIter = std::vec::IntoIter<DemItem>;
+    type IntoIter = TopLevelItems<&'a DetectorErrorModel, DemItem>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.top_level_items()
-            .expect("valid DetectorErrorModel values must iterate as valid top-level items")
-            .into_iter()
+        self.iter()
     }
 }
 
@@ -1119,7 +1059,7 @@ impl Default for DetectorErrorModel {
 /// [`approx_equals`](DetectorErrorModel::approx_equals).
 impl PartialEq for DetectorErrorModel {
     fn eq(&self, other: &Self) -> bool {
-        self.inner.equals(&other.inner)
+        self.inner == other.inner
     }
 }
 
@@ -1244,7 +1184,10 @@ impl Index<usize> for DetectorErrorModel {
     type Output = DemItem;
 
     fn index(&self, index: usize) -> &Self::Output {
-        &self.cached_top_level_items()[index]
+        let slots = self
+            .item_cache
+            .get_or_init(|| vec![OnceCell::new(); self.len()]);
+        slots[index].get_or_init(|| Box::new(self.top_level_item(index)))
     }
 }
 
@@ -1264,7 +1207,7 @@ impl Display for DetectorErrorModel {
 /// `stim::DetectorErrorModel()` for empty ones.
 impl fmt::Debug for DetectorErrorModel {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        if self == &Self::new() {
+        if self.is_empty() {
             return f.write_str("stim::DetectorErrorModel()");
         }
 
@@ -1293,39 +1236,12 @@ impl FromStr for DetectorErrorModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::Array2;
+    use crate::test_util::{bool_matrix, unique_temp_path, unpack_rows};
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::PathBuf;
-    use std::time::SystemTime;
 
     use crate::{Circuit, DemInstructionTarget, DemRepeatBlock, DemTarget};
 
-    fn unique_temp_path(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("time should move forward")
-            .as_nanos();
-        std::env::temp_dir().join(format!("stim-rs-{name}-{nanos}.01"))
-    }
-
-    fn unpack_rows(packed: &[u8], bits_per_row: usize) -> Vec<Vec<bool>> {
-        packed
-            .iter()
-            .map(|byte| {
-                (0..bits_per_row)
-                    .map(|bit| ((byte >> bit) & 1) == 1)
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    }
-
-    fn bool_matrix(rows: Vec<Vec<bool>>) -> Array2<bool> {
-        let nrows = rows.len();
-        let ncols = rows.first().map_or(0, Vec::len);
-        Array2::from_shape_vec((nrows, ncols), rows.into_iter().flatten().collect())
-            .expect("rows should be rectangular")
-    }
     #[test]
     fn detector_error_model_compile_sampler_matches_documented_basic_contract() {
         let dem: DetectorErrorModel = "error(0) D0\nerror(1) D1 D2 L0".parse().unwrap();
@@ -1571,6 +1487,12 @@ mod tests {
         ];
         let mut mutable = model.clone();
 
+        let mut iter = (&model).into_iter();
+        assert_eq!(iter.len(), 3);
+        assert_eq!(iter.nth_back(1).unwrap(), expected[1]);
+        assert_eq!(iter.next().unwrap(), expected[0]);
+        assert_eq!(iter.next_back(), None);
+        assert!(model.item_cache.get().is_none());
         assert_eq!((&model).into_iter().collect::<Vec<_>>(), expected);
         assert_eq!((&mut mutable).into_iter().collect::<Vec<_>>(), expected);
         assert_eq!(model.clone().into_iter().collect::<Vec<_>>(), expected);
@@ -1989,6 +1911,12 @@ mod tests {
         let svg = dem.diagram(crate::DetectorErrorModelDiagramType::MatchGraphSvg);
         let svg_alias = dem.diagram("match-graph-svg".parse().unwrap());
         let svg_html = dem.diagram("match-graph-svg-html".parse().unwrap());
+        for alias in ["matchgraph-html", "match-graph-html"] {
+            assert_eq!(
+                alias.parse(),
+                Ok(crate::DetectorErrorModelDiagramType::MatchGraphSvgHtml)
+            );
+        }
         let gltf = dem.diagram(crate::DetectorErrorModelDiagramType::MatchGraph3d);
         let gltf_html = dem.diagram(crate::DetectorErrorModelDiagramType::MatchGraph3dHtml);
 

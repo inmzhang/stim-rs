@@ -39,8 +39,8 @@ use crate::{Circuit, Result, StimError};
 /// # Ordering and hashing
 ///
 /// `CircuitRepeatBlock` implements [`Eq`], [`Ord`], and [`Hash`].
-/// Ordering is lexicographic by repeat count, then tag, then the string
-/// representation of the body circuit.
+/// Ordering is lexicographic by repeat count, then tag, then the instructions
+/// and nested blocks in the body circuit.
 ///
 /// # Examples
 ///
@@ -60,7 +60,7 @@ use crate::{Circuit, Result, StimError};
 /// circuit.append_repeat_block(25, &body, "").expect("nonzero count");
 /// assert_eq!(circuit.num_measurements(), 25);
 /// ```
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct CircuitRepeatBlock {
     repeat_count: u64,
     body: Circuit,
@@ -68,6 +68,14 @@ pub struct CircuitRepeatBlock {
 }
 
 impl CircuitRepeatBlock {
+    pub(super) fn from_native(repeat_count: u64, body: Circuit, tag: String) -> Self {
+        Self {
+            repeat_count,
+            body,
+            tag,
+        }
+    }
+
     /// Creates a new repeat block that executes `body` exactly
     /// `repeat_count` times.
     ///
@@ -149,7 +157,9 @@ impl CircuitRepeatBlock {
     /// repeat count is 25, this method returns 50.
     #[must_use]
     pub fn num_measurements(&self) -> u64 {
-        self.body.num_measurements() * self.repeat_count
+        self.body
+            .num_measurements()
+            .saturating_mul(self.repeat_count)
     }
 
     /// Returns the repeated body circuit.
@@ -184,28 +194,15 @@ impl Circuit {
         tag: &str,
     ) -> Result<()> {
         self.inner
-            .append_repeat_block(repeat_count, &body.inner, tag)
-            .map_err(StimError::from)
+            .append_repeat_block(repeat_count, &body.inner, tag)?;
+        self.invalidate_item_cache();
+        Ok(())
     }
 }
 
 impl Display for CircuitRepeatBlock {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("REPEAT")?;
-        if !self.tag.is_empty() {
-            write!(f, "[{}]", self.tag)?;
-        }
-        write!(f, " {} {{", self.repeat_count)?;
-        let body = self.body.to_string();
-        if !body.is_empty() {
-            f.write_str("\n")?;
-            for line in body.lines() {
-                writeln!(f, "    {line}")?;
-            }
-        } else {
-            f.write_str("\n")?;
-        }
-        f.write_str("}")
+        crate::common::write_repeat_block(f, "REPEAT", &self.tag, self.repeat_count, &self.body)
     }
 }
 
@@ -219,6 +216,14 @@ impl fmt::Debug for CircuitRepeatBlock {
     }
 }
 
+impl PartialEq for CircuitRepeatBlock {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for CircuitRepeatBlock {}
+
 impl PartialOrd for CircuitRepeatBlock {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
@@ -230,7 +235,7 @@ impl Ord for CircuitRepeatBlock {
         self.repeat_count
             .cmp(&other.repeat_count)
             .then_with(|| self.tag.cmp(&other.tag))
-            .then_with(|| self.body.to_string().cmp(&other.body.to_string()))
+            .then_with(|| self.body.iter().cmp(other.body.iter()))
     }
 }
 
@@ -238,7 +243,10 @@ impl Hash for CircuitRepeatBlock {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.repeat_count.hash(state);
         self.tag.hash(state);
-        self.body.to_string().hash(state);
+        self.body.len().hash(state);
+        for item in self.body.iter() {
+            item.hash(state);
+        }
     }
 }
 

@@ -17,20 +17,13 @@ const char *platform_name() {
 #endif
 }
 
-const char *vendor_mode() {
-#if defined(STIM_RS_VENDOR_STIM_PRESENT)
-  return "present";
-#else
-  return "absent";
-#endif
-}
 }  // namespace
 
 rust::String SmokeProbe::describe() const {
   std::ostringstream report;
   report << "stim-cxx bridge smoke"
          << " target=" << platform_name()
-         << " vendor_stim=" << vendor_mode();
+         << " vendor_stim=present";
   return rust::String(report.str());
 }
 

@@ -1,7 +1,7 @@
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 
-use crate::{Circuit, Gate, GateTarget, Result, StimError};
+use crate::{Circuit, CircuitItem, Gate, GateTarget, Result, StimError, TryIntoGateTarget};
 
 /// A single instruction from a stabilizer circuit, such as `H 0 1` or
 /// `CNOT rec[-1] 5`.
@@ -23,11 +23,9 @@ use crate::{Circuit, Gate, GateTarget, Result, StimError};
 ///
 /// # Gate name canonicalization
 ///
-/// Gate names are canonicalized on construction so that aliases resolve to
-/// the standard name used by Stim. For instance, `"cnot"`, `"CNOT"`, and
-/// `"ZCX"` all become `"CX"`. This ensures that two `CircuitInstruction`
-/// values built from different aliases of the same gate compare equal and
-/// hash identically.
+/// Both text parsing and [`Gate::new`] resolve aliases such as `"CNOT"`
+/// and `"ZCX"` to [`Gate::CX`]. Instructions with identical targets, arguments
+/// and tags then compare equal and hash identically.
 ///
 /// # Measurement counting
 ///
@@ -48,8 +46,8 @@ use crate::{Circuit, Gate, GateTarget, Result, StimError};
 /// # Ordering and hashing
 ///
 /// `CircuitInstruction` implements [`Eq`], [`Ord`], and [`Hash`].
-/// Ordering is lexicographic by name, then tag, then gate arguments (by
-/// bit-pattern), then targets.
+/// Ordering is lexicographic by name, then tag, then numerical gate arguments,
+/// then targets. Signed zeros compare equal.
 ///
 /// # Examples
 ///
@@ -62,10 +60,8 @@ use crate::{Circuit, Gate, GateTarget, Result, StimError};
 /// assert_eq!(h.name(), "H");
 /// assert_eq!(h.num_measurements(), 0);
 ///
-/// // Parsed text still canonicalizes aliases automatically.
-/// let cx = CircuitInstruction::new(
-///     stim::Gate::CX, [0u32, 1u32], std::iter::empty::<f64>(), "",
-/// ).expect("CX is a valid gate");
+/// let cx: CircuitInstruction = "CNOT 0 1".parse().unwrap();
+/// assert_eq!(cx.gate(), stim::Gate::CX);
 /// assert_eq!(cx.name(), "CX");
 /// ```
 ///
@@ -90,7 +86,7 @@ use crate::{Circuit, Gate, GateTarget, Result, StimError};
 /// assert_eq!(inst.tag(), "100ns");
 /// assert_eq!(inst.to_string(), "I[100ns] 2");
 /// ```
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct CircuitInstruction {
     gate: Gate,
     tag: String,
@@ -100,26 +96,13 @@ pub struct CircuitInstruction {
 }
 
 impl CircuitInstruction {
-    /// Creates a new circuit instruction with the given gate name, targets,
-    /// gate arguments, and optional tag.
-    ///
-    /// This is the primary constructor for `CircuitInstruction`. It
-    /// corresponds to Python's `stim.CircuitInstruction.__init__`.
-    ///
-    /// The gate name is canonicalized so that aliases resolve to the standard
-    /// name used by Stim (e.g. `"cnot"` becomes `"CX"`, `"ZCX"` becomes
-    /// `"CX"`). The number of measurements produced by the instruction is
-    /// computed eagerly during construction and cached for later retrieval
-    /// via [`num_measurements()`](Self::num_measurements).
+    /// Creates a validated instruction and caches its measurement count.
     ///
     /// # Arguments
     ///
-    /// * `name` — The gate name (e.g. `"H"`, `"CX"`, `"DEPOLARIZE1"`).
-    ///   Aliases are accepted and will be resolved to the canonical name.
-    /// * `targets` — The qubits, measurement record references, or Pauli
-    ///   targets this instruction acts on. Raw `u32` values are interpreted
-    ///   as qubit indices; use [`GateTarget`] for richer target types such
-    ///   as `rec[-1]` or Pauli `X0`.
+    /// * `gate` — The gate to apply. [`Gate::new`] resolves gate name aliases.
+    /// * `targets` — Items implementing [`TryIntoGateTarget`]. Pass raw `u32` qubit
+    ///   indices, [`GateTarget`] values such as `rec[-1]` or `X0`, or references to either.
     /// * `gate_args` — Numeric parameters for the gate. For noise channels
     ///   these are probabilities (e.g. `[0.01]` for `DEPOLARIZE1`). For
     ///   `OBSERVABLE_INCLUDE` it is the logical observable index. Most
@@ -130,9 +113,8 @@ impl CircuitInstruction {
     ///
     /// # Errors
     ///
-    /// Returns an error if the combination of gate, targets, and
-    /// arguments is not valid according to Stim's gate definitions — for
-    /// example, if a two-qubit gate receives an odd number of targets.
+    /// Returns an error for qubit indices outside the 24-bit range, non-finite
+    /// gate arguments or invalid gate operands, such as an odd target count for `CX`.
     ///
     /// # Examples
     ///
@@ -144,7 +126,7 @@ impl CircuitInstruction {
     /// ```
     pub fn new(
         gate: Gate,
-        targets: impl IntoIterator<Item = impl Into<GateTarget>>,
+        targets: impl IntoIterator<Item = impl TryIntoGateTarget>,
         gate_args: impl IntoIterator<Item = f64>,
         tag: impl Into<String>,
     ) -> Result<Self> {
@@ -152,7 +134,10 @@ impl CircuitInstruction {
             gate,
             tag: tag.into(),
             gate_args: gate_args.into_iter().collect(),
-            targets: targets.into_iter().map(Into::into).collect(),
+            targets: targets
+                .into_iter()
+                .map(TryIntoGateTarget::try_into_gate_target)
+                .collect::<Result<_>>()?,
             num_measurements: 0,
         };
         let num_measurements = instruction.compute_num_measurements()?;
@@ -198,22 +183,32 @@ impl CircuitInstruction {
     /// ```
     fn parse_text(text: &str) -> Result<Self> {
         let circuit = Circuit::from_str(text)?;
-        let normalized = circuit.to_string();
-        if normalized.contains('\n') {
-            return Err(StimError::new(
-                "expected a single circuit instruction, got multiple operations",
-            ));
+        if circuit.len() != 1 {
+            return Err(StimError::new("expected a single circuit instruction"));
         }
-        if normalized.starts_with("REPEAT") {
-            return Err(StimError::new(
+        match circuit.top_level_item(0) {
+            CircuitItem::Instruction(inst) => Ok(inst),
+            CircuitItem::RepeatBlock(_) => Err(StimError::new(
                 "CircuitInstruction cannot represent REPEAT blocks",
-            ));
+            )),
         }
+    }
 
-        let (head, tail) = split_head_and_tail(&normalized);
-        let (name, tag, gate_args) = parse_head(head)?;
-        let targets = parse_targets(tail)?;
-        Self::new(Gate::new(&name)?, targets, gate_args, tag)
+    pub(super) fn from_native(
+        item: stim_cxx::CircuitTopLevelItemData,
+        num_measurements: u64,
+    ) -> Self {
+        Self {
+            gate: Gate::new(&item.name).expect("unknown native Stim gate"),
+            tag: item.tag,
+            gate_args: item.gate_args,
+            targets: item
+                .targets
+                .into_iter()
+                .map(GateTarget::from_raw_data)
+                .collect(),
+            num_measurements,
+        }
     }
 
     /// Returns the instruction's validated gate metadata.
@@ -321,21 +316,22 @@ impl CircuitInstruction {
         if self.targets.is_empty() {
             return Vec::new();
         }
-        if self.targets.iter().any(|target| target.is_combiner()) {
+        if matches!(self.gate, Gate::MPP | Gate::SPP | Gate::SPP_DAG) {
             return split_on_combiners(&self.targets);
         }
 
         if self.gate.is_two_qubit_gate() {
             return self
                 .targets
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|chunk| chunk.to_vec())
                 .collect();
         }
 
         if self.gate.is_single_qubit_gate()
-            || self.gate.produces_measurements()
-            || self.gate.takes_measurement_record_targets()
+            || matches!(self.gate, Gate::DETECTOR | Gate::MPAD | Gate::QUBIT_COORDS)
         {
             return self
                 .targets
@@ -370,6 +366,12 @@ impl CircuitInstruction {
     }
 }
 
+impl PartialEq for CircuitInstruction {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
 impl Eq for CircuitInstruction {}
 
 impl PartialOrd for CircuitInstruction {
@@ -383,7 +385,7 @@ impl Ord for CircuitInstruction {
         self.name()
             .cmp(other.name())
             .then_with(|| self.tag.cmp(&other.tag))
-            .then_with(|| compare_f64_slices(&self.gate_args, &other.gate_args))
+            .then_with(|| crate::common::compare_f64_slices(&self.gate_args, &other.gate_args))
             .then_with(|| self.targets.cmp(&other.targets))
     }
 }
@@ -392,9 +394,7 @@ impl std::hash::Hash for CircuitInstruction {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.name().hash(state);
         self.tag.hash(state);
-        for arg in &self.gate_args {
-            arg.to_bits().hash(state);
-        }
+        crate::common::hash_f64_slice(&self.gate_args, state);
         self.targets.hash(state);
     }
 }
@@ -402,25 +402,15 @@ impl std::hash::Hash for CircuitInstruction {
 impl Display for CircuitInstruction {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())?;
-        if !self.tag.is_empty() {
-            write!(f, "[{}]", self.tag)?;
-        }
-        if !self.gate_args.is_empty() {
-            f.write_str("(")?;
-            for (index, arg) in self.gate_args.iter().enumerate() {
-                if index > 0 {
-                    f.write_str(",")?;
-                }
-                write!(f, "{arg}")?;
-            }
-            f.write_str(")")?;
-        }
+        crate::common::write_tag(f, &self.tag)?;
+        crate::common::write_parens_args(f, &self.gate_args)?;
+        let mut combined = false;
         for target in &self.targets {
-            if target.is_combiner() {
-                write!(f, "{target}")?;
-            } else {
-                write!(f, " {target}")?;
+            if !target.is_combiner() && !combined {
+                f.write_str(" ")?;
             }
+            write!(f, "{target}")?;
+            combined = target.is_combiner();
         }
         Ok(())
     }
@@ -435,14 +425,12 @@ impl fmt::Debug for CircuitInstruction {
 impl Circuit {
     /// Appends a [`CircuitInstruction`] to the end of this circuit.
     ///
-    /// The instruction is serialized to Stim program text and re-parsed by
-    /// the underlying C++ engine, so the result is always consistent with
-    /// Stim's own representation.
+    /// The gate, encoded targets, arguments and tag pass directly to Stim.
+    /// Adjacent compatible instructions can fuse.
     ///
     /// # Errors
     ///
-    /// Returns an error if the instruction's name is empty or if the
-    /// serialized text is rejected by the Stim parser.
+    /// Returns an error if Stim rejects the instruction.
     ///
     /// # Examples
     ///
@@ -455,22 +443,12 @@ impl Circuit {
     /// assert_eq!(circuit.to_string(), "H 0");
     /// ```
     pub fn append_instruction(&mut self, instruction: &CircuitInstruction) -> Result<()> {
-        let raw_targets = instruction
-            .targets()
-            .iter()
-            .copied()
-            .map(|target| target.raw_data())
-            .collect::<Vec<_>>();
-        self.inner
-            .append_with_tag(
-                instruction.name(),
-                &raw_targets,
-                instruction.gate_args(),
-                instruction.tag(),
-            )
-            .map_err(StimError::from)?;
-        self.invalidate_item_cache();
-        Ok(())
+        self.append_gate_targets_with_tag(
+            instruction.gate(),
+            instruction.targets(),
+            instruction.gate_args(),
+            instruction.tag(),
+        )
     }
 }
 
@@ -492,91 +470,12 @@ fn split_on_combiners(targets: &[GateTarget]) -> Vec<Vec<GateTarget>> {
     groups
 }
 
-fn compare_f64_slices(left: &[f64], right: &[f64]) -> std::cmp::Ordering {
-    for (l, r) in left.iter().zip(right.iter()) {
-        let cmp = l.to_bits().cmp(&r.to_bits());
-        if cmp != std::cmp::Ordering::Equal {
-            return cmp;
-        }
-    }
-    left.len().cmp(&right.len())
-}
-
 impl FromStr for CircuitInstruction {
     type Err = StimError;
 
     fn from_str(s: &str) -> Result<Self> {
         Self::parse_text(s)
     }
-}
-
-fn parse_head(head: &str) -> Result<(String, String, Vec<f64>)> {
-    let name_end = head.find(['[', '(']).unwrap_or(head.len());
-    let name = &head[..name_end];
-    let mut rest = &head[name_end..];
-    let mut tag = String::new();
-    let mut gate_args = Vec::new();
-
-    if let Some(after_open) = rest.strip_prefix('[') {
-        let close = after_open
-            .find(']')
-            .ok_or_else(|| StimError::new("unterminated instruction tag"))?;
-        tag = after_open[..close].to_string();
-        rest = &after_open[close + 1..];
-    }
-
-    if let Some(after_open) = rest.strip_prefix('(') {
-        let close = after_open
-            .find(')')
-            .ok_or_else(|| StimError::new("unterminated instruction argument list"))?;
-        let raw_args = &after_open[..close];
-        if !raw_args.is_empty() {
-            gate_args = raw_args
-                .split(',')
-                .map(|arg| {
-                    arg.trim()
-                        .parse::<f64>()
-                        .map_err(|_| StimError::new(format!("invalid gate arg: {arg}")))
-                })
-                .collect::<Result<Vec<_>>>()?;
-        }
-    }
-
-    Ok((name.to_string(), tag, gate_args))
-}
-
-fn split_head_and_tail(text: &str) -> (&str, &str) {
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    for (index, ch) in text.char_indices() {
-        match ch {
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            ' ' if paren_depth == 0 && bracket_depth == 0 => {
-                return (&text[..index], &text[index + 1..]);
-            }
-            _ => {}
-        }
-    }
-    (text, "")
-}
-
-fn parse_targets(targets_text: &str) -> Result<Vec<GateTarget>> {
-    let mut targets = Vec::new();
-    for group in targets_text.split_whitespace() {
-        let mut parts = group.split('*').peekable();
-        while let Some(part) = parts.next() {
-            if !part.is_empty() {
-                targets.push(part.parse::<GateTarget>()?);
-            }
-            if parts.peek().is_some() {
-                targets.push(GateTarget::combiner());
-            }
-        }
-    }
-    Ok(targets)
 }
 
 #[cfg(test)]
@@ -884,7 +783,7 @@ mod tests {
         assert_eq!(multi_args.to_string(), "PAULI_CHANNEL_1(0.1,0.2,0.3) 0");
 
         let mpp = CircuitInstruction::from_str("MPP X0*Y1").unwrap();
-        assert_eq!(mpp.to_string(), "MPP X0* Y1");
+        assert_eq!(mpp.to_string(), "MPP X0*Y1");
         assert!(format!("{mpp:?}").contains("CircuitInstruction"));
 
         let low = CircuitInstruction::new(Gate::X_ERROR, [0u32], [0.1], "").unwrap();

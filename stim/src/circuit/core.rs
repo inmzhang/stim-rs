@@ -1,5 +1,5 @@
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
 use std::fs;
 use std::ops::{Add, AddAssign, Index, Mul, MulAssign};
@@ -12,8 +12,8 @@ use super::{
     support::{convert_explained_error, detecting_region_entries_to_map},
 };
 use crate::common::bit_packing::unpack_bits;
-use crate::common::parse::{coordinate_entries_to_map, decode_measurement_solution};
-use crate::common::slicing::{compute_slice_indices, normalize_index};
+use crate::common::parse::{coordinate_entries_to_map, detector_indices};
+use crate::common::slicing::{TopLevelItems, normalize_index, slice_bounds};
 use crate::noise::NoiseModel;
 use crate::{
     DemTarget, DetectorErrorModel, DetectorSampler, ExplainedError, Flow, Gate, GateTarget,
@@ -31,8 +31,11 @@ pub enum CircuitDiagramType {
     Timeline3dHtml,
     DetSliceText,
     DetSliceSvg,
+    DetSliceSvgHtml,
     TimeSliceSvg,
+    TimeSliceSvgHtml,
     DetSliceWithOpsSvg,
+    DetSliceWithOpsSvgHtml,
     MatchGraphSvg,
     MatchGraphSvgHtml,
     MatchGraph3d,
@@ -52,8 +55,11 @@ impl CircuitDiagramType {
             Self::Timeline3dHtml => "timeline-3d-html",
             Self::DetSliceText => "detslice-text",
             Self::DetSliceSvg => "detslice-svg",
+            Self::DetSliceSvgHtml => "detslice-svg-html",
             Self::TimeSliceSvg => "timeslice-svg",
+            Self::TimeSliceSvgHtml => "timeslice-svg-html",
             Self::DetSliceWithOpsSvg => "detslice-with-ops-svg",
+            Self::DetSliceWithOpsSvgHtml => "detslice-with-ops-svg-html",
             Self::MatchGraphSvg => "matchgraph-svg",
             Self::MatchGraphSvgHtml => "matchgraph-svg-html",
             Self::MatchGraph3d => "matchgraph-3d",
@@ -81,23 +87,27 @@ impl FromStr for CircuitDiagramType {
             "timeline-3d" => Ok(Self::Timeline3d),
             "timeline-3d-html" => Ok(Self::Timeline3dHtml),
             "detslice-text" | "detector-slice-text" => Ok(Self::DetSliceText),
-            "detslice-svg" | "detslice" | "detslice-html" | "detslice-svg-html"
-            | "detector-slice-svg" | "detector-slice" => Ok(Self::DetSliceSvg),
-            "timeslice-svg"
-            | "time-slice-svg"
-            | "timeslice"
-            | "time-slice"
-            | "timeslice-html"
-            | "time-slice-html"
-            | "timeslice-svg-html"
-            | "time-slice-svg-html" => Ok(Self::TimeSliceSvg),
-            "detslice-with-ops-svg"
-            | "detslice-with-ops"
-            | "detslice-with-ops-html"
-            | "detslice-with-ops-svg-html"
-            | "time+detector-slice-svg" => Ok(Self::DetSliceWithOpsSvg),
+            "detslice-svg" | "detslice" | "detector-slice-svg" | "detector-slice" => {
+                Ok(Self::DetSliceSvg)
+            }
+            "detslice-html" | "detslice-svg-html" => Ok(Self::DetSliceSvgHtml),
+            "timeslice-svg" | "time-slice-svg" | "timeslice" | "time-slice" => {
+                Ok(Self::TimeSliceSvg)
+            }
+            "timeslice-html" | "time-slice-html" | "timeslice-svg-html" | "time-slice-svg-html" => {
+                Ok(Self::TimeSliceSvgHtml)
+            }
+            "detslice-with-ops-svg" | "detslice-with-ops" | "time+detector-slice-svg" => {
+                Ok(Self::DetSliceWithOpsSvg)
+            }
+            "detslice-with-ops-html" | "detslice-with-ops-svg-html" => {
+                Ok(Self::DetSliceWithOpsSvgHtml)
+            }
             "matchgraph-svg" | "match-graph-svg" => Ok(Self::MatchGraphSvg),
-            "matchgraph-svg-html" | "match-graph-svg-html" => Ok(Self::MatchGraphSvgHtml),
+            "matchgraph-svg-html"
+            | "match-graph-svg-html"
+            | "matchgraph-html"
+            | "match-graph-html" => Ok(Self::MatchGraphSvgHtml),
             "matchgraph-3d" | "match-graph-3d" => Ok(Self::MatchGraph3d),
             "matchgraph-3d-html" | "match-graph-3d-html" => Ok(Self::MatchGraph3dHtml),
             "interactive" => Ok(Self::Interactive),
@@ -109,11 +119,6 @@ impl FromStr for CircuitDiagramType {
 
 /// A mutable stabilizer circuit.
 ///
-/// The `Circuit` struct is arguably the most important type in the entire Stim
-/// library. It is the interface through which you describe a noisy quantum
-/// computation to Stim, in order to perform fast bulk sampling or fast error
-/// analysis.
-///
 /// A circuit is a sequence of operations (gates, noise channels, measurements,
 /// resets, annotations) applied to qubits. Circuits can contain `REPEAT` blocks
 /// to compactly represent repetitive structure, such as the rounds of a quantum
@@ -122,10 +127,7 @@ impl FromStr for CircuitDiagramType {
 ///
 /// # Typical workflow
 ///
-/// Suppose you want to use a matching-based decoder on a new quantum error
-/// correction construction. Stim can help, but the very first step is to create
-/// a `Circuit` implementing the construction. Once you have the circuit you can
-/// then use:
+/// When testing a quantum error correction circuit with a matching decoder, use
 ///
 /// - [`Circuit::detector_error_model`] to create an object that can be used to
 ///   configure the decoder,
@@ -161,7 +163,11 @@ impl FromStr for CircuitDiagramType {
 /// ```
 pub struct Circuit {
     pub(crate) inner: stim_cxx::Circuit,
-    item_cache: OnceCell<Vec<CircuitItem>>,
+    item_cache: OnceCell<Vec<OnceCell<Box<CircuitItem>>>>,
+}
+
+fn raw_gate_targets(targets: &[GateTarget]) -> Vec<u32> {
+    targets.iter().map(|target| target.raw_data()).collect()
 }
 
 impl Circuit {
@@ -170,6 +176,18 @@ impl Circuit {
             inner,
             item_cache: OnceCell::new(),
         }
+    }
+
+    pub(crate) fn from_instruction(instruction: &CircuitInstruction) -> Result<Self> {
+        let mut circuit = Self::new();
+        circuit.append_instruction(instruction)?;
+        Ok(circuit)
+    }
+
+    pub(crate) fn from_repeat_block(block: &CircuitRepeatBlock) -> Result<Self> {
+        let mut circuit = Self::new();
+        circuit.append_repeat_block(block.repeat_count(), block.body(), block.tag())?;
+        Ok(circuit)
     }
 
     pub(crate) fn invalidate_item_cache(&mut self) {
@@ -270,7 +288,7 @@ impl Circuit {
     /// * `allow_gauge_detectors` - When `true`, non-deterministic detectors are
     ///   treated as gauge degrees of freedom and removed via Gaussian elimination
     ///   rather than causing an error.
-    /// * `approximate_disjoint_errors` - When greater than `0.0`, disjoint error
+    /// * `approximate_disjoint_errors` - A probability in `0.0..=1.0`. When positive, disjoint error
     ///   components with probability at or below this threshold are approximated
     ///   as independent errors. Set to `0.0` (the default) to reject any
     ///   circuits that produce disjoint errors.
@@ -345,6 +363,13 @@ impl Circuit {
     #[must_use]
     pub fn missing_detectors(&self, unknown_input: bool) -> Self {
         Self::from_inner(self.inner.missing_detectors(unknown_input))
+    }
+
+    /// Finds missing detectors and reports unsupported measurements or invalid lookbacks.
+    pub fn try_missing_detectors(&self, unknown_input: bool) -> Result<Self> {
+        Ok(Self::from_inner(
+            self.inner.try_missing_detectors(unknown_input)?,
+        ))
     }
 
     /// Converts the circuit into an equivalent stabilizer tableau.
@@ -423,7 +448,7 @@ impl Circuit {
     /// negative, giving a total false positive probability of 2^-256.
     pub fn has_flow(&self, flow: &Flow, unsigned: bool) -> Result<bool> {
         self.inner
-            .has_flow(&flow.to_string(), unsigned)
+            .has_flow_refs(&[flow.as_ref()], unsigned)
             .map_err(StimError::from)
     }
 
@@ -441,7 +466,10 @@ impl Circuit {
     /// the `unsigned` flag, and caveats around false positive rates.
     pub fn has_all_flows(&self, flows: &[Flow], unsigned: bool) -> Result<bool> {
         self.inner
-            .has_all_flows(flows.iter().map(ToString::to_string).collect(), unsigned)
+            .has_flow_refs(
+                &flows.iter().map(Flow::as_ref).collect::<Vec<_>>(),
+                unsigned,
+            )
             .map_err(StimError::from)
     }
 
@@ -467,9 +495,9 @@ impl Circuit {
     pub fn flow_generators(&self) -> Result<Vec<Flow>> {
         Ok(self
             .inner
-            .flow_generators()
+            .flow_generator_data()?
             .into_iter()
-            .map(Flow::from_canonical_text)
+            .map(Flow::from_data)
             .collect())
     }
 
@@ -505,11 +533,8 @@ impl Circuit {
     /// ```
     pub fn solve_flow_measurements(&self, flows: &[Flow]) -> Result<Vec<Option<Vec<i32>>>> {
         self.inner
-            .solve_flow_measurements(flows.iter().map(ToString::to_string).collect())
-            .map_err(StimError::from)?
-            .into_iter()
-            .map(decode_measurement_solution)
-            .collect()
+            .solve_flow_refs(&flows.iter().map(Flow::as_ref).collect::<Vec<_>>())
+            .map_err(StimError::from)
     }
 
     /// Time-reverses the circuit while preserving error correction structure.
@@ -548,19 +573,14 @@ impl Circuit {
         flows: &[Flow],
         dont_turn_measurements_into_resets: bool,
     ) -> Result<(Self, Vec<Flow>)> {
-        let (circuit_text, flow_texts) = self
-            .inner
-            .time_reversed_for_flows(
-                flows.iter().map(ToString::to_string).collect(),
-                dont_turn_measurements_into_resets,
-            )
-            .map_err(StimError::from)?;
-        let circuit = Self::from_str(&circuit_text)?;
-        let flows = flow_texts
-            .into_iter()
-            .map(Flow::from_canonical_text)
-            .collect::<Vec<_>>();
-        Ok((circuit, flows))
+        let (circuit, flows) = self.inner.time_reversed_for_flow_refs(
+            &flows.iter().map(Flow::as_ref).collect::<Vec<_>>(),
+            dont_turn_measurements_into_resets,
+        )?;
+        Ok((
+            Self::from_inner(circuit),
+            flows.into_iter().map(Flow::from_data).collect(),
+        ))
     }
 
     /// Returns the number of top-level operations in the circuit.
@@ -570,7 +590,9 @@ impl Circuit {
     /// top-level item (the block itself).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.item_cache
+            .get()
+            .map_or_else(|| self.inner.len(), Vec::len)
     }
 
     /// Returns whether the circuit has no top-level operations.
@@ -631,6 +653,18 @@ impl Circuit {
     #[must_use]
     pub fn count_determined_measurements(&self, unknown_input: bool) -> u64 {
         self.inner.count_determined_measurements(unknown_input)
+    }
+
+    /// Counts determined measurements, returning an error for unsupported instructions.
+    pub fn try_count_determined_measurements(&self, unknown_input: bool) -> Result<u64> {
+        self.inner
+            .try_count_determined_measurements(unknown_input)
+            .map_err(Into::into)
+    }
+
+    /// Repeats the circuit, returning an error if fused repetition counts overflow.
+    pub fn try_repeat(&self, repetitions: u64) -> Result<Self> {
+        Ok(Self::from_inner(self.inner.try_repeat(repetitions)?))
     }
 
     /// Returns the total number of detector bits produced when sampling the
@@ -739,18 +773,15 @@ impl Circuit {
         Ok(())
     }
 
-    /// Appends an operation into the circuit, specified by gate name, qubit
-    /// targets (as raw indices), and gate arguments (the parenthesized
-    /// parameters like probabilities or observable indices).
+    /// Appends a [`Gate`] with plain qubit indices and numeric arguments.
     ///
-    /// Each target is a plain qubit index (`u32`). For richer targets such as
-    /// measurement record targets, Pauli targets, or inverted targets, use
-    /// [`Circuit::append_gate_targets`] instead.
+    /// Use [`Gate::new`] to resolve a textual name or alias. For record references,
+    /// Pauli factors and inverted targets, use [`Self::append_gate_targets`].
     ///
     /// # Errors
     ///
-    /// Returns an error if the gate name is unrecognized, or if the number of
-    /// targets or arguments is invalid for the gate.
+    /// Returns an error for qubit indices outside the 24-bit range, non-finite
+    /// arguments, or operands that the gate does not accept.
     ///
     /// # Examples
     ///
@@ -763,6 +794,9 @@ impl Circuit {
     /// assert_eq!(circuit.to_string(), "X 0 2\nX_ERROR(0.125) 0");
     /// ```
     pub fn append(&mut self, gate: Gate, targets: &[u32], args: &[f64]) -> Result<()> {
+        if targets.iter().any(|&q| q >= 1 << 24) {
+            return Err(StimError::new("plain qubit indices must fit in 24 bits"));
+        }
         self.inner
             .append_with_tag(gate.name(), targets, args, "")
             .map_err(StimError::from)?;
@@ -772,17 +806,14 @@ impl Circuit {
 
     /// Appends an operation into the circuit using rich [`GateTarget`] values.
     ///
-    /// Unlike [`Circuit::append`] which only accepts plain qubit indices, this
-    /// method accepts the full range of target types supported by Stim,
-    /// including Pauli targets (`target_x`, `target_y`, `target_z`),
-    /// measurement record targets, sweep bit targets, and inverted targets.
-    /// This is necessary for gates like `CORRELATED_ERROR`, `DETECTOR`, and
-    /// `MPP` which require these specialized target types.
+    /// Use [`GateTarget::x`], [`GateTarget::y`] and [`GateTarget::z`] for Pauli
+    /// factors, [`GateTarget::rec`] for prior measurements and [`GateTarget::sweep_bit`]
+    /// for sweep controls. [`GateTarget::inverted`] reverses an invertible target.
     ///
     /// # Errors
     ///
-    /// Returns an error if the gate name is unrecognized, or if the targets
-    /// or arguments are invalid for the gate.
+    /// Returns an error for non-finite arguments or operands that the gate
+    /// does not accept.
     ///
     /// # Examples
     ///
@@ -807,9 +838,20 @@ impl Circuit {
         targets: &[GateTarget],
         args: &[f64],
     ) -> Result<()> {
-        let raw_targets: Vec<u32> = targets.iter().map(|target| target.raw_data()).collect();
+        self.append_gate_targets_with_tag(gate, targets, args, "")
+    }
+
+    /// Appends a gate with rich targets and a Stim instruction tag.
+    pub fn append_gate_targets_with_tag(
+        &mut self,
+        gate: Gate,
+        targets: &[GateTarget],
+        args: &[f64],
+        tag: &str,
+    ) -> Result<()> {
+        let raw_targets = raw_gate_targets(targets);
         self.inner
-            .append_with_tag(gate.name(), &raw_targets, args, "")
+            .append_with_tag(gate.name(), &raw_targets, args, tag)
             .map_err(StimError::from)?;
         self.invalidate_item_cache();
         Ok(())
@@ -911,6 +953,11 @@ impl Circuit {
         Self::from_inner(self.inner.with_inlined_feedback())
     }
 
+    /// Returns feedback conversion errors, including invalid measurement lookbacks.
+    pub fn try_with_inlined_feedback(&self) -> Result<Self> {
+        Ok(Self::from_inner(self.inner.try_with_inlined_feedback()?))
+    }
+
     /// Returns a copy of the circuit with all instruction tags removed.
     ///
     /// Tags are optional strings attached to instructions (e.g.
@@ -940,7 +987,12 @@ impl Circuit {
     /// ```
     #[must_use]
     pub fn flattened(&self) -> Self {
-        Self::from_inner(self.inner.flattened())
+        self.try_flattened().expect("failed to flatten circuit")
+    }
+
+    /// Expands repeats and resolves coordinate shifts, reporting expansion errors.
+    pub fn try_flattened(&self) -> Result<Self> {
+        Ok(Self::from_inner(self.inner.try_flattened()?))
     }
 
     /// Returns an equivalent circuit with gates decomposed into (mostly) the
@@ -975,6 +1027,11 @@ impl Circuit {
         Self::from_inner(self.inner.decomposed())
     }
 
+    /// Decomposes the circuit and reports unsupported operations.
+    pub fn try_decomposed(&self) -> Result<Self> {
+        Ok(Self::from_inner(self.inner.try_decomposed()?))
+    }
+
     /// Returns the inverse of the circuit, when one exists.
     ///
     /// The inverse circuit undoes the unitary implemented by the original. This
@@ -993,14 +1050,10 @@ impl Circuit {
 
     /// Converts the circuit into OpenQASM text.
     ///
-    /// The `open_qasm_version` should be `2` or `3`. Version 3 supports
-    /// operations on classical bits, feedback, subroutines, and detector/
-    /// observable annotations. Version 2 requires inlining non-standard
-    /// dissipative gates and drops detectors/observables.
-    ///
-    /// When `skip_dets_and_obs` is `true`, the output omits detector and
-    /// observable registers, avoiding the need for an internal circuit
-    /// simulation. When `false`, those registers are computed and included.
+    /// [`OpenQasmVersion::V3`] supports classical feedback and detector and
+    /// observable annotations. Select [`OpenQasmVersion::V2`] for older tools.
+    /// Set `skip_dets_and_obs` to omit detector and observable registers and
+    /// skip the simulation needed to compute them.
     ///
     /// # Errors
     ///
@@ -1047,35 +1100,66 @@ impl Circuit {
             .map_err(StimError::from)
     }
 
+    /// Exports a Crumble URL with numbered error markers. Each key is a marker
+    /// index. Stim uses the first circuit location of each explained error and
+    /// expands repeat blocks containing markers.
+    pub fn to_crumble_url_with_marks(
+        &self,
+        skip_detectors: bool,
+        marks: &BTreeMap<i32, Vec<ExplainedError>>,
+    ) -> Result<String> {
+        let mut entries = Vec::new();
+        for (&index, errors) in marks {
+            for location in errors
+                .iter()
+                .filter_map(|err| err.circuit_error_locations().first())
+            {
+                let stack_frames = location
+                    .stack_frames()
+                    .iter()
+                    .map(|frame| stim_cxx::CircuitErrorLocationStackFrameData {
+                        instruction_offset: frame.instruction_offset(),
+                        iteration_index: frame.iteration_index(),
+                        instruction_repetitions_arg: frame.instruction_repetitions_arg(),
+                    })
+                    .collect();
+                let paulis = location
+                    .flipped_pauli_product()
+                    .iter()
+                    .map(|t| t.gate_target().raw_data())
+                    .collect();
+                let observable = location
+                    .flipped_measurement()
+                    .into_iter()
+                    .flat_map(|m| m.observable())
+                    .map(|t| t.gate_target().raw_data())
+                    .collect();
+                entries.push(stim_cxx::CrumbleMark {
+                    index,
+                    stack_frames,
+                    paulis,
+                    observable,
+                });
+            }
+        }
+        self.inner
+            .to_crumble_url_with_marks(skip_detectors, &entries)
+            .map_err(Into::into)
+    }
+
     /// Renders a circuit diagram of the requested type.
     ///
-    /// Many diagram types are supported:
+    /// Choose a [`CircuitDiagramType`] such as [`CircuitDiagramType::TimelineText`]
+    /// for an ASCII timeline or [`CircuitDiagramType::DetSliceSvg`] for a picture
+    /// of detector stabilizers. SVG and 3D variants ending in `Html` include a
+    /// viewer. [`CircuitDiagramType::Interactive`] returns a Crumble editor page.
     ///
-    /// - `"timeline-text"` (default): An ASCII diagram of operations over time,
-    ///   including measurement record indices and detector annotations.
-    /// - `"timeline-svg"`: An SVG image of operations over time.
-    /// - `"timeline-3d"`: A 3D GLTF model of operations over time.
-    /// - `"detslice-text"`: An ASCII diagram of detector stabilizers at a given
-    ///   tick.
-    /// - `"detslice-svg"`: An SVG image of detector stabilizers using the Pauli
-    ///   color convention XYZ = RGB.
-    /// - `"matchgraph-svg"`: An SVG image of the matching graph extracted from
-    ///   the circuit's detector error model.
-    /// - `"matchgraph-3d"`: A 3D GLTF model of the matching graph.
-    /// - `"timeslice-svg"`: An SVG image of operations between two ticks, laid
-    ///   out in 2D.
-    /// - `"detslice-with-ops-svg"`: A combination of `timeslice-svg` and
-    ///   `detslice-svg` overlaid.
-    /// - `"interactive"` / `"interactive-html"`: An HTML page containing
-    ///   Crumble initialized with the circuit.
-    ///
-    /// Variants ending in `"-html"` wrap the SVG/3D content in a resizable
-    /// HTML iframe.
+    /// Slices span the circuit by default and include all detectors. Use
+    /// [`Self::diagram_with_tick_range`] to restrict the time interval.
     ///
     /// # Errors
     ///
-    /// Returns an error if the diagram type is unrecognized or the circuit
-    /// contains features incompatible with the requested diagram.
+    /// Returns an error for circuit features incompatible with the requested diagram.
     ///
     /// # Examples
     ///
@@ -1091,14 +1175,17 @@ impl Circuit {
             .map_err(StimError::from)
     }
 
-    /// Renders a diagram focused on a single tick.
+    /// Renders a diagram focused on a single tick. Tick zero is the start
+    /// of the circuit. Tick one is the first `TICK` instruction.
     pub fn diagram_with_tick(&self, type_name: CircuitDiagramType, tick: u64) -> Result<String> {
         self.inner
             .diagram_with_options(type_name.as_str(), Some((tick, 1)), None)
             .map_err(StimError::from)
     }
 
-    /// Renders a diagram over a tick range.
+    /// Renders `tick_count` slices starting at `tick_start`, clipped to the
+    /// circuit. A count of zero or an overflowing end tick returns an error.
+    /// A row count of zero or `None` uses Stim's automatic layout.
     pub fn diagram_with_tick_range(
         &self,
         type_name: CircuitDiagramType,
@@ -1111,7 +1198,9 @@ impl Circuit {
             .map_err(StimError::from)
     }
 
-    /// Renders a diagram filtered to selected detecting regions.
+    /// Renders a diagram filtered to selected detecting regions. The range
+    /// is `(first_tick, count)`. An empty filter list selects all detectors.
+    /// Use [`DetectingRegionFilter::AllObservables`] to include logical observables.
     pub fn diagram_with_filters(
         &self,
         type_name: CircuitDiagramType,
@@ -1119,43 +1208,39 @@ impl Circuit {
         rows: Option<usize>,
         filters: &[DetectingRegionFilter],
     ) -> Result<String> {
+        filters
+            .iter()
+            .try_for_each(DetectingRegionFilter::validate)?;
         self.inner
             .diagram_with_options_and_filters(
                 type_name.as_str(),
                 tick_range,
                 rows,
-                self.encode_diagram_filters(filters)?,
+                Self::encode_diagram_filters(filters),
             )
             .map_err(StimError::from)
     }
 
-    fn encode_diagram_filters(&self, filters: &[DetectingRegionFilter]) -> Result<Vec<String>> {
-        let mut result = Vec::new();
-        for filter in filters {
-            match filter {
-                DetectingRegionFilter::AllDetectors => {
-                    for index in 0..self.num_detectors() {
-                        result.push(format!("D{index}"));
-                    }
-                }
-                DetectingRegionFilter::AllObservables => {
-                    for index in 0..self.num_observables() {
-                        result.push(format!("L{index}"));
-                    }
-                }
-                DetectingRegionFilter::Target(target) => result.push(target.to_string()),
-                DetectingRegionFilter::DetectorCoordinatePrefix(prefix) => {
-                    result.push(
-                        prefix
-                            .iter()
-                            .map(|value| value.to_string())
-                            .collect::<Vec<_>>()
-                            .join(","),
-                    );
-                }
-            }
-        }
-        Ok(result)
+    fn encode_diagram_filters(filters: &[DetectingRegionFilter]) -> Vec<String> {
+        filters
+            .iter()
+            .map(|filter| match filter {
+                DetectingRegionFilter::AllDetectors => String::new(),
+                DetectingRegionFilter::AllObservables => "L".to_owned(),
+                DetectingRegionFilter::Target(target) => target.to_string(),
+                DetectingRegionFilter::DetectorCoordinatePrefix(prefix) => prefix
+                    .iter()
+                    .map(|value| {
+                        if value.is_nan() {
+                            "*".to_owned()
+                        } else {
+                            value.to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+            })
+            .collect()
     }
 
     /// Returns a SAT problem encoding the shortest logical error search.
@@ -1191,10 +1276,7 @@ impl Circuit {
 
     /// Returns detecting regions for all detectors and observables.
     pub fn detecting_regions(&self) -> Result<BTreeMap<DemTarget, BTreeMap<u64, PauliString>>> {
-        self.inner
-            .detecting_regions()
-            .map_err(StimError::from)
-            .and_then(detecting_region_entries_to_map)
+        self.detecting_regions_with_options(None, None, false)
     }
 
     /// Returns detecting regions with explicit target and tick filters.
@@ -1204,21 +1286,43 @@ impl Circuit {
         ticks: Option<&[u64]>,
         ignore_anticommutation_errors: bool,
     ) -> Result<BTreeMap<DemTarget, BTreeMap<u64, PauliString>>> {
-        self.inner
-            .detecting_regions_with_options(
-                targets
-                    .map(|targets| targets.iter().map(ToString::to_string).collect())
-                    .unwrap_or_default(),
-                ticks
-                    .map(std::borrow::ToOwned::to_owned)
-                    .unwrap_or_default(),
-                ignore_anticommutation_errors,
-            )
-            .map_err(StimError::from)
-            .and_then(detecting_region_entries_to_map)
+        if targets.is_some_and(|targets| targets.iter().any(|t| t.is_separator())) {
+            return Err(StimError::new(
+                "a separator cannot select a detecting region",
+            ));
+        }
+        if targets.is_some_and(<[_]>::is_empty) {
+            return Ok(BTreeMap::new());
+        }
+        let names: Vec<_> = targets
+            .unwrap_or_default()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        self.regions_for_targets(&names, ticks, ignore_anticommutation_errors)
+    }
+
+    fn regions_for_targets(
+        &self,
+        targets: &[String],
+        ticks: Option<&[u64]>,
+        ignore_anticommutation_errors: bool,
+    ) -> Result<BTreeMap<DemTarget, BTreeMap<u64, PauliString>>> {
+        if ticks.is_some_and(<[_]>::is_empty) {
+            return Ok(BTreeMap::new());
+        }
+        detecting_region_entries_to_map(self.inner.detecting_regions_with_options(
+            targets,
+            ticks.unwrap_or_default(),
+            ignore_anticommutation_errors,
+        )?)
     }
 
     /// Returns detecting regions using higher-level filter helpers.
+    ///
+    /// Empty filters include all detectors and observables, as in
+    /// [`Self::detecting_regions`]. Diagrams default to detectors only.
+    /// Use [`DetectingRegionFilter::AllDetectors`] to select the same set for both.
     pub fn detecting_regions_with_filters(
         &self,
         filters: &[DetectingRegionFilter],
@@ -1229,25 +1333,25 @@ impl Circuit {
             return self.detecting_regions_with_options(None, ticks, ignore_anticommutation_errors);
         }
 
-        let mut detector_coordinates: Option<BTreeMap<u64, Vec<f64>>> = None;
-        let mut targets = BTreeSet::new();
+        filters
+            .iter()
+            .try_for_each(DetectingRegionFilter::validate)?;
+        let detector_coordinates = if filters
+            .iter()
+            .any(|filter| matches!(filter, DetectingRegionFilter::DetectorCoordinatePrefix(_)))
+        {
+            self.get_detector_coordinates(None)?
+        } else {
+            BTreeMap::new()
+        };
+        let mut targets = Vec::new();
         for filter in filters {
-            for target in
-                filter.matching_targets(self.num_detectors(), self.num_observables(), || {
-                    if let Some(coords) = &detector_coordinates {
-                        return Ok(coords.clone());
-                    }
-                    let coords = self.get_detector_coordinates(None)?;
-                    detector_coordinates = Some(coords.clone());
-                    Ok(coords)
-                })?
-            {
-                targets.insert(target);
-            }
+            filter.append_matching_targets(&detector_coordinates, &mut targets);
         }
-
-        let targets: Vec<DemTarget> = targets.into_iter().collect();
-        self.detecting_regions_with_options(Some(&targets), ticks, ignore_anticommutation_errors)
+        if targets.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        self.regions_for_targets(&targets, ticks, ignore_anticommutation_errors)
     }
 
     /// Returns detector coordinates, optionally filtered to selected ids.
@@ -1255,9 +1359,7 @@ impl Circuit {
         &self,
         only: Option<&[u64]>,
     ) -> Result<BTreeMap<u64, Vec<f64>>> {
-        let included = only
-            .map(std::borrow::ToOwned::to_owned)
-            .unwrap_or_else(|| (0..self.num_detectors()).collect());
+        let included = detector_indices(only, || self.num_detectors())?;
         self.inner
             .get_detector_coordinates(&included)
             .map(coordinate_entries_to_map)
@@ -1353,7 +1455,7 @@ impl Circuit {
     pub fn get(&self, index: isize) -> Result<CircuitItem> {
         let normalized = normalize_index(index, self.len())
             .ok_or_else(|| StimError::new(format!("index {index} out of range")))?;
-        Ok(self.cached_top_level_items()[normalized].clone())
+        Ok(self[normalized].clone())
     }
 
     /// Returns a sliced circuit over top-level items.
@@ -1369,21 +1471,11 @@ impl Circuit {
         if step == 0 {
             return Err(StimError::new("slice step cannot be zero"));
         }
-        let len = self.len() as isize;
-        let indices = compute_slice_indices(len, start, stop, step);
-        if indices.is_empty() {
-            return Ok(Self::new());
-        }
-        let slice_start = indices[0];
-        let slice_step = if indices.len() >= 2 {
-            indices[1] - indices[0]
-        } else {
-            step
-        };
+        let (start, count) = slice_bounds(self.len() as isize, start, stop, step);
         Ok(Self::from_inner(self.inner.get_slice(
-            slice_start as i64,
-            slice_step as i64,
-            indices.len() as i64,
+            start as i64,
+            step as i64,
+            count as i64,
         )))
     }
 
@@ -1400,13 +1492,13 @@ impl Circuit {
     pub fn pop(&mut self, index: isize) -> Result<CircuitItem> {
         let normalized = normalize_index(index, self.len())
             .ok_or_else(|| StimError::new(format!("index {index} out of range")))?;
-        let popped = self.cached_top_level_items()[normalized].clone();
+        let popped = self.top_level_item(normalized);
         self.inner.remove_top_level(normalized);
         self.invalidate_item_cache();
         Ok(popped)
     }
 
-    /// Inserts an operation before the given top-level index.
+    /// Inserts an operation before the given top-level index. The index `len()` appends.
     ///
     /// # Examples
     ///
@@ -1422,18 +1514,13 @@ impl Circuit {
     ) -> Result<()> {
         let len = self.len() as isize;
         let normalized = if index < 0 { len + index } else { index };
-        if !(0..len).contains(&normalized) {
+        if !(0..=len).contains(&normalized) {
             return Err(StimError::new(format!("index {index} out of range")));
         }
 
         match operation.into() {
             CircuitInsertOperation::Instruction(instruction) => {
-                let raw_targets = instruction
-                    .targets()
-                    .iter()
-                    .copied()
-                    .map(|target| target.raw_data())
-                    .collect::<Vec<_>>();
+                let raw_targets = raw_gate_targets(instruction.targets());
                 self.inner
                     .insert_with_tag(
                         normalized as usize,
@@ -1490,64 +1577,48 @@ impl Circuit {
                     Ok(())
                 }
             }
-            CircuitInsertOperation::RepeatBlock(repeat_block) => {
-                self.inner
-                    .append_repeat_block(
-                        repeat_block.repeat_count(),
-                        &repeat_block.body().inner,
-                        repeat_block.tag(),
-                    )
-                    .map_err(StimError::from)?;
-                self.invalidate_item_cache();
-                Ok(())
+            CircuitInsertOperation::RepeatBlock(block) => {
+                self.append_repeat_block(block.repeat_count(), block.body(), block.tag())
             }
         }
     }
 
-    fn top_level_items(&self) -> Result<Vec<CircuitItem>> {
-        Ok(self.cached_top_level_items().clone())
-    }
-
-    fn top_level_item(&self, index: usize) -> CircuitItem {
-        Self::build_top_level_item(&self.inner, index)
-    }
-
-    fn build_top_level_item(inner: &stim_cxx::Circuit, index: usize) -> CircuitItem {
-        let item = inner.top_level_item(index);
+    pub(crate) fn top_level_item(&self, index: usize) -> CircuitItem {
+        let (item, count) = self.inner.top_level_item_with_measurements(index);
         if item.is_repeat_block {
-            CircuitItem::RepeatBlock(
-                CircuitRepeatBlock::new(
-                    item.repeat_count,
-                    &Self::from_inner(inner.top_level_repeat_block_body(index)),
-                    item.tag,
-                )
-                .expect("stim-cxx repeat block data should be valid"),
-            )
+            CircuitItem::RepeatBlock(CircuitRepeatBlock::from_native(
+                item.repeat_count,
+                Self::from_inner(self.inner.top_level_repeat_block_body(index)),
+                item.tag,
+            ))
         } else {
-            CircuitItem::Instruction(
-                CircuitInstruction::new(
-                    Gate::new(&item.name).expect("stim-cxx instruction gate should be valid"),
-                    item.targets.into_iter().map(GateTarget::from_raw_data),
-                    item.gate_args,
-                    item.tag,
-                )
-                .expect("stim-cxx instruction data should be valid"),
-            )
+            CircuitItem::Instruction(CircuitInstruction::from_native(item, count))
         }
     }
 
-    fn cached_top_level_items(&self) -> &Vec<CircuitItem> {
-        self.item_cache.get_or_init(|| {
-            (0..self.len())
-                .map(|index| self.top_level_item(index))
-                .collect()
-        })
+    /// Visits top-level operations lazily, without expanding repeat blocks or filling the index cache.
+    pub fn iter(&self) -> TopLevelItems<&Self, CircuitItem> {
+        TopLevelItems::new(self, self.len(), |source, i| source.top_level_item(i))
     }
 
     /// Returns the circuit's reference sample in bit-packed form.
     #[must_use]
     pub fn reference_sample_bit_packed(&self) -> Vec<u8> {
         self.inner.reference_sample_bit_packed()
+    }
+
+    /// Returns the packed reference sample or a native simulation error.
+    pub fn try_reference_sample_bit_packed(&self) -> Result<Vec<u8>> {
+        self.inner
+            .try_reference_sample_bit_packed()
+            .map_err(Into::into)
+    }
+
+    /// Computes both packed sign arrays in one pass, validating record lookbacks.
+    pub fn try_reference_detector_and_observable_signs_bit_packed(
+        &self,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        self.inner.try_reference_signs().map_err(Into::into)
     }
 
     /// Returns the circuit's reference sample as unpacked booleans.
@@ -1575,10 +1646,8 @@ impl Circuit {
     /// Returns packed detector and observable signs for the reference sample.
     #[must_use]
     pub fn reference_detector_and_observable_signs_bit_packed(&self) -> (Vec<u8>, Vec<u8>) {
-        (
-            self.reference_detector_signs_bit_packed(),
-            self.reference_observable_signs_bit_packed(),
-        )
+        self.try_reference_detector_and_observable_signs_bit_packed()
+            .expect("invalid reference signs")
     }
 
     /// Returns unpacked detector signs for the reference sample.
@@ -1608,9 +1677,10 @@ impl Circuit {
     /// Returns unpacked detector and observable signs for the reference sample.
     #[must_use]
     pub fn reference_detector_and_observable_signs(&self) -> (Vec<bool>, Vec<bool>) {
+        let (dets, obs) = self.reference_detector_and_observable_signs_bit_packed();
         (
-            self.reference_detector_signs(),
-            self.reference_observable_signs(),
+            unpack_bits(&dets, self.num_detectors() as usize),
+            unpack_bits(&obs, self.num_observables() as usize),
         )
     }
 
@@ -1659,6 +1729,9 @@ impl Circuit {
     }
 
     /// Generates a named example circuit with explicit noise parameters.
+    ///
+    /// Each probability must be finite and in `0.0..=1.0`. The distance and
+    /// number of rounds must be supported by the selected code and task.
     pub fn generated_with_noise(
         code_task: &str,
         distance: usize,
@@ -1725,6 +1798,53 @@ impl Circuit {
         }
     }
 
+    /// Compiles a sampler, returning an error if Stim cannot compute the reference.
+    pub fn try_compile_sampler(
+        &self,
+        skip_reference_sample: bool,
+        seed: u64,
+    ) -> Result<MeasurementSampler> {
+        Ok(MeasurementSampler {
+            inner: self
+                .inner
+                .try_compile_sampler(skip_reference_sample, seed)?,
+        })
+    }
+
+    /// Samples flips relative to the supplied noiseless measurement record.
+    /// Its length must equal [`num_measurements`](Self::num_measurements).
+    ///
+    /// ```
+    /// let circuit: stim::Circuit = "M 0 1".parse()?;
+    /// let mut sampler = circuit.compile_sampler_with_reference(&[false, true], 42)?;
+    /// assert_eq!(sampler.sample_bit_packed(2), [2, 2]);
+    /// # Ok::<(), stim::StimError>(())
+    /// ```
+    pub fn compile_sampler_with_reference(
+        &self,
+        reference: &[bool],
+        seed: u64,
+    ) -> Result<MeasurementSampler> {
+        if reference.len() as u64 != self.num_measurements() {
+            return Err(StimError::new(
+                "reference sample length must equal num_measurements",
+            ));
+        }
+        self.compile_sampler_with_reference_bit_packed(&crate::pack_bits(reference), seed)
+    }
+
+    /// Like [`compile_sampler_with_reference`](Self::compile_sampler_with_reference), with
+    /// one little-endian packed row. Bits beyond the last measurement are ignored.
+    pub fn compile_sampler_with_reference_bit_packed(
+        &self,
+        reference: &[u8],
+        seed: u64,
+    ) -> Result<MeasurementSampler> {
+        Ok(MeasurementSampler {
+            inner: self.inner.compile_sampler_with_reference(reference, seed)?,
+        })
+    }
+
     /// Compiles a detector-event sampler for the circuit.
     ///
     /// # Examples
@@ -1747,13 +1867,21 @@ impl Circuit {
         }
     }
 
+    /// Compiles a seeded detector sampler, reporting invalid measurement
+    /// references and overflowing batch dimensions as errors.
+    pub fn try_compile_detector_sampler(&self, seed: u64) -> Result<DetectorSampler> {
+        Ok(DetectorSampler {
+            inner: self.inner.try_compile_detector_sampler(seed)?,
+        })
+    }
+
     /// Compiles a measurements-to-detection-events converter for the circuit.
     ///
     /// # Examples
     ///
     /// ```
     /// let circuit: stim::Circuit = "X 0\nM 0\nDETECTOR rec[-1]".parse().unwrap();
-    /// let mut converter = circuit.compile_m2d_converter(false);
+    /// let converter = circuit.compile_m2d_converter(false);
     /// let converted = converter
     ///     .convert(ndarray::array![[false], [true]].view(), None, false, false)
     ///     .unwrap();
@@ -1770,45 +1898,45 @@ impl Circuit {
             inner: self.inner.compile_m2d_converter(skip_reference_sample),
         }
     }
+
+    /// Compiles a converter with fallible reference-sample calculation.
+    pub fn try_compile_m2d_converter(
+        &self,
+        skip_reference_sample: bool,
+    ) -> Result<MeasurementsToDetectionEventsConverter> {
+        Ok(MeasurementsToDetectionEventsConverter {
+            inner: self
+                .inner
+                .try_compile_m2d_converter(skip_reference_sample)?,
+        })
+    }
 }
 
 impl IntoIterator for Circuit {
     type Item = CircuitItem;
-    type IntoIter = std::vec::IntoIter<CircuitItem>;
+    type IntoIter = TopLevelItems<Self, CircuitItem>;
 
     fn into_iter(self) -> Self::IntoIter {
         let len = self.len();
-        let Self { inner, item_cache } = self;
-        item_cache
-            .into_inner()
-            .unwrap_or_else(|| {
-                (0..len)
-                    .map(|index| Self::build_top_level_item(&inner, index))
-                    .collect()
-            })
-            .into_iter()
+        TopLevelItems::new(self, len, Self::top_level_item)
     }
 }
 
 impl IntoIterator for &Circuit {
     type Item = CircuitItem;
-    type IntoIter = std::vec::IntoIter<CircuitItem>;
+    type IntoIter = TopLevelItems<Self, CircuitItem>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.top_level_items()
-            .expect("valid Circuit values must iterate as valid top-level items")
-            .into_iter()
+        self.iter()
     }
 }
 
-impl IntoIterator for &mut Circuit {
+impl<'a> IntoIterator for &'a mut Circuit {
     type Item = CircuitItem;
-    type IntoIter = std::vec::IntoIter<CircuitItem>;
+    type IntoIter = TopLevelItems<&'a Circuit, CircuitItem>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.top_level_items()
-            .expect("valid Circuit values must iterate as valid top-level items")
-            .into_iter()
+        self.iter()
     }
 }
 
@@ -1826,7 +1954,7 @@ impl Default for Circuit {
 
 impl PartialEq for Circuit {
     fn eq(&self, other: &Self) -> bool {
-        self.inner.equals(&other.inner)
+        self.inner == other.inner
     }
 }
 
@@ -1874,7 +2002,10 @@ impl Index<usize> for Circuit {
     type Output = CircuitItem;
 
     fn index(&self, index: usize) -> &Self::Output {
-        &self.cached_top_level_items()[index]
+        let slots = self
+            .item_cache
+            .get_or_init(|| vec![OnceCell::new(); self.len()]);
+        slots[index].get_or_init(|| Box::new(self.top_level_item(index)))
     }
 }
 
@@ -1886,7 +2017,7 @@ impl Display for Circuit {
 
 impl fmt::Debug for Circuit {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        if self == &Self::new() {
+        if self.is_empty() {
             return f.write_str("stim::Circuit()");
         }
 
@@ -1906,27 +2037,11 @@ impl FromStr for Circuit {
 
 #[cfg(test)]
 mod api_tests {
+    use crate::test_util::{bool_matrix, unique_temp_path};
+    use std::fs;
     use std::str::FromStr;
-    use std::{fs, path::PathBuf, time::SystemTime};
-
-    use ndarray::Array2;
 
     use crate::{Circuit, Gate};
-
-    fn unique_temp_path(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("time should move forward")
-            .as_nanos();
-        std::env::temp_dir().join(format!("stim-rs-{name}-{nanos}.stim"))
-    }
-
-    fn bool_matrix(rows: Vec<Vec<bool>>) -> Array2<bool> {
-        let nrows = rows.len();
-        let ncols = rows.first().map_or(0, Vec::len);
-        Array2::from_shape_vec((nrows, ncols), rows.into_iter().flatten().collect())
-            .expect("rows should be rectangular")
-    }
 
     fn gate(name: &str) -> Gate {
         name.parse().expect("gate should parse")
@@ -2487,7 +2602,6 @@ mod api_tests {
             Circuit::from_str("X 0\nM 0\nDETECTOR rec[-1]").expect("circuit should parse");
         let converter = circuit.compile_m2d_converter(false);
 
-        let mut converter = converter;
         let dets = converter.convert_measurements_bit_packed(&[0b0, 0b1], 2, false);
 
         assert_eq!(dets, vec![0b1, 0b0]);
@@ -2500,7 +2614,6 @@ mod api_tests {
                 .expect("circuit should parse");
         let converter = circuit.compile_m2d_converter(false);
 
-        let mut converter = converter;
         let (dets, obs) =
             converter.convert_measurements_bit_packed_separate_observables(&[0b0, 0b1], 2);
 
@@ -2516,7 +2629,6 @@ mod api_tests {
         .expect("circuit should parse");
         let converter = circuit.compile_m2d_converter(false);
 
-        let mut converter = converter;
         let dets = converter.convert_measurements_and_sweep_bits_bit_packed(
             &[0b0, 0b1, 0b0, 0b1],
             &[0b0, 0b0, 0b1, 0b1],
@@ -2535,7 +2647,6 @@ mod api_tests {
         .expect("circuit should parse");
         let converter = circuit.compile_m2d_converter(false);
 
-        let mut converter = converter;
         let dets = converter
             .convert_measurements_and_sweep_bits(
                 bool_matrix(vec![vec![false], vec![true], vec![false], vec![true]]).view(),
@@ -2563,7 +2674,6 @@ mod api_tests {
         .expect("circuit should parse");
         let converter = circuit.compile_m2d_converter(false);
 
-        let mut converter = converter;
         let (dets, obs) = converter
             .convert_measurements_and_sweep_bits_separate_observables(
                 bool_matrix(vec![vec![false], vec![true], vec![false], vec![true]]).view(),
@@ -2587,7 +2697,6 @@ mod api_tests {
             Circuit::from_str("X 0\nM 0\nDETECTOR rec[-1]").expect("circuit should parse");
         let converter = circuit.compile_m2d_converter(false);
 
-        let mut converter = converter;
         let dets = converter
             .convert_measurements(bool_matrix(vec![vec![false], vec![true]]).view(), false)
             .expect("conversion should succeed");
@@ -2602,7 +2711,6 @@ mod api_tests {
                 .expect("circuit should parse");
         let converter = circuit.compile_m2d_converter(false);
 
-        let mut converter = converter;
         let (dets, obs) = converter
             .convert_measurements_separate_observables(
                 bool_matrix(vec![vec![false], vec![true]]).view(),
@@ -2622,7 +2730,7 @@ mod api_tests {
         let circuit =
             Circuit::from_str("X 0\nM 0\nDETECTOR rec[-1]\nOBSERVABLE_INCLUDE(0) rec[-1]")
                 .expect("circuit should parse");
-        let mut converter = circuit.compile_m2d_converter(false);
+        let converter = circuit.compile_m2d_converter(false);
 
         fs::write(&measurements_path, "0\n1\n").expect("measurement file should write");
 
@@ -3366,6 +3474,12 @@ mod residual_api_tests {
         ];
         let mut mutable = circuit.clone();
 
+        let mut iter = (&circuit).into_iter();
+        assert_eq!(iter.len(), 3);
+        assert_eq!(iter.nth_back(1).unwrap(), expected[1]);
+        assert_eq!(iter.next().unwrap(), expected[0]);
+        assert_eq!(iter.next_back(), None);
+        assert!(circuit.item_cache.get().is_none());
         assert_eq!((&circuit).into_iter().collect::<Vec<_>>(), expected);
         assert_eq!((&mut mutable).into_iter().collect::<Vec<_>>(), expected);
         assert_eq!(circuit.clone().into_iter().collect::<Vec<_>>(), expected);
@@ -3491,22 +3605,19 @@ mod residual_api_tests {
     #[test]
     fn circuit_insert_validates_bounds_and_empty_circuit_case() {
         let mut circuit = Circuit::new();
-        assert!(
-            circuit
-                .insert(0, CircuitInstruction::new(Gate::X, [0u32], [], "").unwrap())
-                .is_err()
-        );
-
+        circuit
+            .insert(0, CircuitInstruction::new(Gate::X, [0u32], [], "").unwrap())
+            .unwrap();
+        assert_eq!(circuit.to_string(), "X 0");
         let mut non_empty = Circuit::from_str("X 0\nY 1").unwrap();
-        assert!(
-            non_empty
-                .insert(2, CircuitInstruction::new(Gate::Z, [2u32], [], "").unwrap())
-                .is_err()
-        );
+        let z = CircuitInstruction::new(Gate::Z, [2u32], [], "").unwrap();
+        assert!(non_empty.insert(3, &z).is_err());
+        non_empty.insert(2, &z).unwrap();
+        assert_eq!(non_empty.to_string(), "X 0\nY 1\nZ 2");
         assert!(
             non_empty
                 .insert(
-                    -3,
+                    -4,
                     CircuitInstruction::new(Gate::Z, [2u32], [], "").unwrap()
                 )
                 .is_err()
@@ -3951,7 +4062,8 @@ mod residual_api_tests {
             .diagram(crate::CircuitDiagramType::Interactive)
             .unwrap();
         assert!(svg.contains("<svg"));
-        assert!(svg_html.contains("<svg"));
+        assert!(svg_html.contains("<iframe"));
+        assert!(svg_html.contains("data:image/svg+xml;base64,"));
         assert!(gltf.contains("\"nodes\"") || gltf.contains("\"scenes\""));
         assert!(gltf_html.contains("<html") || gltf_html.contains("iframe"));
         assert!(interactive.contains("<html") || interactive.contains("Crumble"));
@@ -4008,7 +4120,7 @@ mod residual_api_tests {
             "detslice-svg-html"
                 .parse::<crate::CircuitDiagramType>()
                 .unwrap(),
-            crate::CircuitDiagramType::DetSliceSvg
+            crate::CircuitDiagramType::DetSliceSvgHtml
         );
         assert_eq!(
             "time-slice-svg"
@@ -4024,7 +4136,7 @@ mod residual_api_tests {
             "detslice-with-ops-svg-html"
                 .parse::<crate::CircuitDiagramType>()
                 .unwrap(),
-            crate::CircuitDiagramType::DetSliceWithOpsSvg
+            crate::CircuitDiagramType::DetSliceWithOpsSvgHtml
         );
         assert_eq!(
             "time+detector-slice-svg"
@@ -4066,6 +4178,102 @@ mod residual_api_tests {
         assert!(detslice_svg.contains("<svg"));
         assert!(timeslice_svg.contains("<svg"));
         assert!(with_ops_svg.contains("<svg"));
+    }
+
+    #[test]
+    fn circuit_diagram_supports_all_svg_html_variants_and_default_slices() {
+        use crate::CircuitDiagramType::*;
+        let c: Circuit = "R 0\nTICK\nM 0\nDETECTOR rec[-1]".parse().unwrap();
+        for kind in [DetSliceSvg, TimeSliceSvg, DetSliceWithOpsSvg] {
+            let svg = c.diagram(kind).unwrap();
+            assert!(svg.starts_with("<svg"));
+            assert_eq!(svg, c.diagram_with_tick_range(kind, 0, 2, None).unwrap());
+        }
+        assert!(c.diagram(DetSliceText).unwrap().contains("D0"));
+        for kind in [
+            TimelineSvgHtml,
+            DetSliceSvgHtml,
+            TimeSliceSvgHtml,
+            DetSliceWithOpsSvgHtml,
+            MatchGraphSvgHtml,
+        ] {
+            assert_eq!(
+                kind.as_str().parse::<crate::CircuitDiagramType>().unwrap(),
+                kind
+            );
+            let html = c.diagram_with_tick(kind, 1).unwrap();
+            assert!(html.starts_with("<iframe"));
+            assert!(html.contains("data:image/svg+xml;base64,"));
+            assert!(html.ends_with("</iframe>"));
+        }
+    }
+
+    #[test]
+    fn circuit_diagram_validates_tick_arithmetic_and_terminal_ticks() {
+        use crate::CircuitDiagramType::*;
+        let c: Circuit = "H 0\nTICK".parse().unwrap();
+        assert!(
+            c.diagram_with_tick(TimelineSvg, 5)
+                .unwrap()
+                .starts_with("<svg")
+        );
+        assert!(c.diagram_with_tick(TimelineText, 0).is_err());
+        assert!(c.diagram_with_tick(DetSliceSvg, 2).is_err());
+        assert!(c.diagram_with_tick(TimeSliceSvg, 1).is_err());
+        assert!(c.diagram_with_tick(DetSliceWithOpsSvg, 1).is_err());
+        assert!(c.diagram_with_tick_range(TimeSliceSvg, 0, 0, None).is_err());
+        assert!(
+            c.diagram_with_tick_range(TimelineSvg, 1, u64::MAX, None)
+                .is_err()
+        );
+        assert!(
+            c.diagram_with_tick_range(DetSliceSvg, 0, 2, Some(usize::MAX))
+                .unwrap()
+                .starts_with("<svg")
+        );
+        let invalid: Circuit = "M 0\nDETECTOR rec[-2]".parse().unwrap();
+        assert!(invalid.diagram(DetSliceSvg).is_err());
+        assert!(invalid.diagram(Interactive).unwrap().contains("rec[-2]"));
+        let vacuous: Circuit = "DETECTOR".parse().unwrap();
+        assert!(vacuous.diagram(TimelineText).is_err());
+        assert!(vacuous.diagram(TimelineSvg).is_err());
+        let no_endpoint: Circuit = "CZ sweep[1] sweep[2]".parse().unwrap();
+        assert!(no_endpoint.diagram(Timeline3d).is_err());
+        assert!(no_endpoint.diagram(TimeSliceSvg).is_err());
+        assert!(no_endpoint.diagram(DetSliceSvg).is_ok());
+        assert!(no_endpoint.diagram(MatchGraphSvg).is_ok());
+    }
+
+    #[test]
+    fn circuit_diagram_distinguishes_default_empty_and_wildcard_filters() {
+        use crate::CircuitDiagramType::DetSliceText;
+        use DetectingRegionFilter::*;
+        let c: Circuit = "R 0\nTICK\nM 0\nDETECTOR(1, 2) rec[-1]\nOBSERVABLE_INCLUDE(4) rec[-1]"
+            .parse()
+            .unwrap();
+        let render = |filters: &[DetectingRegionFilter]| {
+            c.diagram_with_filters(DetSliceText, Some((1, 1)), None, filters)
+                .unwrap()
+        };
+        let defaults = c.diagram_with_tick(DetSliceText, 1).unwrap();
+        assert_eq!(defaults, render(&[AllDetectors]));
+        assert_eq!(
+            defaults,
+            render(&[DetectorCoordinatePrefix(vec![f64::NAN, 2.0])])
+        );
+        assert!(defaults.contains("D0") && !defaults.contains("L4"));
+        assert_eq!(defaults, render(&[]));
+        let empty = render(&[DetectorCoordinatePrefix(vec![2.0])]);
+        assert!(!empty.contains("D0") && !empty.contains("L4"));
+        let observables = render(&[AllObservables]);
+        assert!(observables.contains("L4") && !observables.contains("D0"));
+        let both = render(&[AllDetectors, AllObservables]);
+        assert!(both.contains("D0") && both.contains("L4"));
+        let no_observables: Circuit = "R 0\nTICK\nM 0\nDETECTOR rec[-1]".parse().unwrap();
+        let empty = no_observables
+            .diagram_with_filters(DetSliceText, Some((1, 1)), None, &[AllObservables])
+            .unwrap();
+        assert!(!empty.contains("D0"));
     }
 
     #[test]
@@ -4293,13 +4501,11 @@ mod residual_api_tests {
             .parse()
             .unwrap();
         assert_eq!(format!("{:?}", Circuit::new()), "stim::Circuit()");
-        let encoded = circuit
-            .encode_diagram_filters(&[
-                DetectingRegionFilter::AllDetectors,
-                DetectingRegionFilter::AllObservables,
-            ])
-            .unwrap();
-        assert_eq!(encoded, vec!["D0".to_string(), "L0".to_string()]);
+        let encoded = Circuit::encode_diagram_filters(&[
+            DetectingRegionFilter::AllDetectors,
+            DetectingRegionFilter::AllObservables,
+        ]);
+        assert_eq!(encoded, ["", "L"]);
         assert!(circuit.likeliest_error_sat_problem().unwrap().contains('p'));
         assert_eq!(
             circuit

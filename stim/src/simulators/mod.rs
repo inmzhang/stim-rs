@@ -1,11 +1,11 @@
-#![allow(clippy::too_many_arguments)]
-
 use std::fmt;
 use std::path::Path;
 
-use crate::common::bit_packing::{pack_rows_array, unpack_rows_array};
+use crate::common::bit_packing::{contiguous_slice, pack_rows_array, unpack_rows_array};
+use crate::common::io::shot_path;
 use crate::{Result, ShotDataFormat, StimError};
 use ndarray::{Array2, ArrayView2};
+use stim_cxx::{FlipTableKind, ObservableMode, PauliAxis};
 
 /// Fast repeated measurement sampling from a compiled Stim circuit.
 ///
@@ -119,7 +119,7 @@ pub struct DemSampler {
 ///     DETECTOR rec[-2]
 ///     OBSERVABLE_INCLUDE(0) rec[-2]
 /// ".parse().unwrap();
-/// let mut converter = circuit.compile_m2d_converter(false);
+/// let converter = circuit.compile_m2d_converter(false);
 ///
 /// let result = converter.convert(
 ///     ndarray::array![[true, false], [false, false]].view(),
@@ -226,7 +226,9 @@ pub enum ConvertedMeasurements {
     DetectionEvents(Array2<bool>),
     /// Detector events plus a separate observable-flip matrix.
     ///
-    /// The first [`Array2<bool>`] has shape `(num_shots, num_detectors)`.
+    /// The first [`Array2<bool>`] has shape `(num_shots, num_detectors)`, or
+    /// `(num_shots, num_detectors + num_observables)` when `append_observables`
+    /// is also `true`.
     /// The second has shape `(num_shots, num_observables)`.
     DetectionEventsAndObservables(Array2<bool>, Array2<bool>),
 }
@@ -263,8 +265,8 @@ pub enum BitTable {
 ///
 /// Returned by [`FlipSimulator::to_ndarray`]. Contains five [`BitTable`]
 /// matrices representing the X-basis flips, Z-basis flips, measurement flip
-/// records, detector flip records, and observable flip records. Each matrix
-/// has one row per batch instance.
+/// records, detector flip records, and observable flip records. By default,
+/// each matrix has one row per batch instance.
 ///
 /// # Examples
 ///
@@ -290,30 +292,6 @@ pub struct FlipSimulatorArrays {
 }
 
 impl MeasurementSampler {
-    /// Creates a measurement sampler for the given circuit.
-    ///
-    /// The sampler uses a noiseless reference sample, collected from the circuit
-    /// using Stim's Tableau simulator during initialization, as a baseline for
-    /// deriving more samples using an error-propagation simulator.
-    ///
-    /// # Arguments
-    ///
-    /// * `circuit` - The stabilizer circuit to sample measurements from.
-    /// * `skip_reference_sample` - When `true`, the reference sample is set to
-    ///   all zeros instead of being collected from the circuit. This means
-    ///   returned results represent whether each measurement was *flipped*,
-    ///   rather than actual measurement outcomes. Useful when you only care
-    ///   about error propagation or when you know the all-zero result is a valid
-    ///   noiseless outcome. Computing the reference sample is the most expensive
-    ///   part of initialization, so skipping it is an effective optimization.
-    /// * `seed` - Deterministically seeds the random number generator. Making
-    ///   the exact same series of calls on the same machine with the same Stim
-    ///   version will produce the same results. Results are *not* guaranteed to
-    ///   be consistent across Stim versions, SIMD widths, or varying shot
-    ///   counts.
-    ///
-    /// # Examples
-    ///
     /// Returns the number of measurement bits produced per shot.
     ///
     /// This equals the total number of `M` (and similar measurement)
@@ -335,6 +313,11 @@ impl MeasurementSampler {
         self.inner.sample_bit_packed(shots)
     }
 
+    /// Samples packed shots, reporting native simulation errors and dimension overflow.
+    pub fn try_sample_bit_packed(&mut self, shots: u64) -> Result<Vec<u8>> {
+        self.inner.try_sample_bit_packed(shots).map_err(Into::into)
+    }
+
     /// Samples a batch of measurement results as an unpacked boolean matrix.
     ///
     /// Returns an `Array2<bool>` with shape `(shots, num_measurements)`.
@@ -351,7 +334,7 @@ impl MeasurementSampler {
     pub fn sample(&mut self, shots: u64) -> Array2<bool> {
         let packed = self.sample_bit_packed(shots);
         let num_measurements = self.num_measurements() as usize;
-        unpack_rows_array(&packed, num_measurements)
+        unpack_rows_array(&packed, shots as usize, num_measurements)
     }
 
     /// Samples measurements from the circuit and writes them directly to a file.
@@ -364,7 +347,7 @@ impl MeasurementSampler {
     ///
     /// * `shots` - The number of times to sample every measurement.
     /// * `filepath` - The file path to write results to.
-    /// * `format_name` - The output format.
+    /// * `format_name` - The output [`ShotDataFormat`].
     ///
     /// # Errors
     ///
@@ -389,14 +372,18 @@ impl MeasurementSampler {
         filepath: impl AsRef<Path>,
         format_name: ShotDataFormat,
     ) -> Result<()> {
-        let path = filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("filepath must be valid UTF-8"))?;
+        let path = shot_path(filepath.as_ref(), "filepath")?;
         self.inner
             .sample_write(shots, path, format_name.as_str())
             .map_err(StimError::from)
     }
+}
+
+fn ensure_real_observable(observable: &crate::PauliString) -> Result<()> {
+    if observable.has_imaginary_phase() {
+        return Err(StimError::new("observable must have a real phase"));
+    }
+    Ok(())
 }
 
 impl TableauSimulator {
@@ -445,6 +432,13 @@ impl TableauSimulator {
     /// state. If smaller, qubits beyond the new limit are discarded.
     pub fn set_num_qubits(&mut self, new_num_qubits: usize) {
         self.inner.set_num_qubits(new_num_qubits);
+    }
+
+    /// Resizes the simulator, reporting dimensions outside Stim's qubit range.
+    pub fn try_set_num_qubits(&mut self, new_num_qubits: usize) -> Result<()> {
+        self.inner
+            .try_set_num_qubits(new_num_qubits)
+            .map_err(Into::into)
     }
 
     /// Returns a copy of the simulator's current inverse stabilizer tableau.
@@ -509,7 +503,24 @@ impl TableauSimulator {
     /// assert_eq!(sim.current_measurement_record(), vec![true]);
     /// ```
     pub fn do_circuit(&mut self, circuit: &crate::Circuit) {
-        self.inner.do_circuit(&circuit.inner);
+        self.try_do_circuit(circuit)
+            .expect("circuit simulation failed");
+    }
+
+    /// Applies a circuit and returns invalid record references and other native errors.
+    pub fn try_do_circuit(&mut self, circuit: &crate::Circuit) -> Result<()> {
+        self.inner
+            .try_do_circuit(&circuit.inner)
+            .map_err(Into::into)
+    }
+
+    /// Copies the current state with an independent random stream starting at `seed`.
+    /// [`Clone::clone`] instead copies the current random stream.
+    #[must_use]
+    pub fn copy_with_seed(&self, seed: u64) -> Self {
+        let mut copy = self.clone();
+        copy.inner.reseed(seed);
+        copy
     }
 
     /// Applies a Pauli string as a Pauli product gate to the simulator.
@@ -526,7 +537,15 @@ impl TableauSimulator {
     /// assert_eq!(sim.measure_many(&[0, 1]), vec![false, true]);
     /// ```
     pub fn do_pauli_string(&mut self, pauli_string: &crate::PauliString) {
-        self.inner.do_pauli_string(&pauli_string.inner);
+        self.try_do_pauli_string(pauli_string)
+            .expect("failed to apply Pauli string");
+    }
+
+    /// Applies a Pauli string, reporting errors when growing the simulator.
+    pub fn try_do_pauli_string(&mut self, pauli_string: &crate::PauliString) -> Result<()> {
+        self.inner
+            .try_do_pauli_string(&pauli_string.inner)
+            .map_err(Into::into)
     }
 
     /// Applies an arbitrary Clifford operation (given as a [`Tableau`](crate::Tableau))
@@ -537,7 +556,15 @@ impl TableauSimulator {
     /// `targets = &[5, 3]`, the tableau's qubit 0 acts on simulator
     /// qubit 5 and its qubit 1 acts on simulator qubit 3.
     pub fn do_tableau(&mut self, tableau: &crate::Tableau, targets: &[usize]) {
-        self.inner.do_tableau(&tableau.inner, targets);
+        self.try_do_tableau(tableau, targets)
+            .expect("invalid tableau targets");
+    }
+
+    /// Applies the tableau after checking that every input qubit has one distinct target.
+    pub fn try_do_tableau(&mut self, tableau: &crate::Tableau, targets: &[usize]) -> Result<()> {
+        self.inner
+            .try_do_tableau(&tableau.inner, targets)
+            .map_err(Into::into)
     }
 
     /// Applies a circuit-like operation to the simulator.
@@ -553,25 +580,15 @@ impl TableauSimulator {
         operation: impl Into<TableauSimulatorOperation<'a>>,
     ) -> crate::Result<()> {
         match operation.into() {
-            TableauSimulatorOperation::Circuit(circuit) => {
-                self.do_circuit(circuit);
-                Ok(())
-            }
+            TableauSimulatorOperation::Circuit(circuit) => self.try_do_circuit(circuit),
             TableauSimulatorOperation::PauliString(pauli_string) => {
-                self.do_pauli_string(pauli_string);
-                Ok(())
+                self.try_do_pauli_string(pauli_string)
             }
             TableauSimulatorOperation::Instruction(instruction) => {
-                let mut circuit = crate::Circuit::new();
-                circuit.append_instruction(instruction)?;
-                self.do_circuit(&circuit);
-                Ok(())
+                self.try_do_circuit(&crate::Circuit::from_instruction(instruction)?)
             }
             TableauSimulatorOperation::RepeatBlock(block) => {
-                let mut circuit = crate::Circuit::new();
-                circuit.append_repeat_block(block.repeat_count(), block.body(), block.tag())?;
-                self.do_circuit(&circuit);
-                Ok(())
+                self.try_do_circuit(&crate::Circuit::from_repeat_block(block)?)
             }
         }
     }
@@ -596,10 +613,14 @@ impl TableauSimulator {
     /// ```
     #[must_use]
     pub fn peek_bloch(&mut self, target: usize) -> crate::PauliString {
-        crate::PauliString {
-            inner: self.inner.peek_bloch(target),
-            imag: false,
-        }
+        self.try_peek_bloch(target).expect("invalid qubit target")
+    }
+
+    /// Like [`Self::peek_bloch`], returning an error if the qubit index exceeds 24 bits.
+    pub fn try_peek_bloch(&mut self, target: usize) -> Result<crate::PauliString> {
+        Ok(crate::PauliString::from_real(
+            self.inner.try_peek_bloch(target)?,
+        ))
     }
 
     /// Returns the X-axis expectation value of a qubit: `-1`, `0`, or `+1`.
@@ -608,7 +629,14 @@ impl TableauSimulator {
     /// and `0` if the X observable is not determined (e.g. in `|0>` or
     /// entangled).
     pub fn peek_x(&mut self, target: usize) -> i32 {
-        self.inner.peek_x(target)
+        self.try_peek_x(target).expect("invalid qubit target")
+    }
+
+    /// Like [`Self::peek_x`], returning an error if the qubit index exceeds 24 bits.
+    pub fn try_peek_x(&mut self, target: usize) -> Result<i32> {
+        self.inner
+            .peek_axis(PauliAxis::X, target)
+            .map_err(Into::into)
     }
 
     /// Returns the Y-axis expectation value of a qubit: `-1`, `0`, or `+1`.
@@ -616,7 +644,14 @@ impl TableauSimulator {
     /// Returns `+1` if the qubit is in the `|+i>` state, `-1` if in `|-i>`,
     /// and `0` if the Y observable is not determined.
     pub fn peek_y(&mut self, target: usize) -> i32 {
-        self.inner.peek_y(target)
+        self.try_peek_y(target).expect("invalid qubit target")
+    }
+
+    /// Like [`Self::peek_y`], returning an error if the qubit index exceeds 24 bits.
+    pub fn try_peek_y(&mut self, target: usize) -> Result<i32> {
+        self.inner
+            .peek_axis(PauliAxis::Y, target)
+            .map_err(Into::into)
     }
 
     /// Returns the Z-axis expectation value of a qubit: `-1`, `0`, or `+1`.
@@ -624,7 +659,14 @@ impl TableauSimulator {
     /// Returns `+1` if the qubit is in the `|0>` state, `-1` if in `|1>`,
     /// and `0` if the Z observable is not determined.
     pub fn peek_z(&mut self, target: usize) -> i32 {
-        self.inner.peek_z(target)
+        self.try_peek_z(target).expect("invalid qubit target")
+    }
+
+    /// Like [`Self::peek_z`], returning an error if the qubit index exceeds 24 bits.
+    pub fn try_peek_z(&mut self, target: usize) -> Result<i32> {
+        self.inner
+            .peek_axis(PauliAxis::Z, target)
+            .map_err(Into::into)
     }
 
     /// Destructively measures a single qubit in the Z basis and returns the result.
@@ -647,6 +689,11 @@ impl TableauSimulator {
         self.inner.measure(target)
     }
 
+    /// Like [`Self::measure`], returning an error if the qubit index exceeds 24 bits.
+    pub fn try_measure(&mut self, target: usize) -> Result<bool> {
+        self.inner.try_measure(target).map_err(Into::into)
+    }
+
     /// Destructively measures several qubits in the Z basis and returns the results.
     ///
     /// Equivalent to calling [`measure`](Self::measure) on each target in
@@ -662,6 +709,11 @@ impl TableauSimulator {
     #[must_use]
     pub fn measure_many(&mut self, targets: &[usize]) -> Vec<bool> {
         self.inner.measure_many(targets)
+    }
+
+    /// Checks all targets before measuring. An empty slice produces no results.
+    pub fn try_measure_many(&mut self, targets: &[usize]) -> Result<Vec<bool>> {
+        self.inner.try_measure_many(targets).map_err(Into::into)
     }
 
     /// Returns a standardized list of the simulator's current stabilizer generators.
@@ -686,11 +738,11 @@ impl TableauSimulator {
     /// ```
     #[must_use]
     pub fn canonical_stabilizers(&self) -> Vec<crate::PauliString> {
-        self.current_inverse_tableau()
-            .inverse(false)
-            .to_stabilizers(true)
-            .expect("canonical stabilizers from the simulator tableau should be valid")
+        self.inner
+            .canonical_stabilizers()
+            .expect("could not export canonical stabilizers")
             .into_iter()
+            .map(crate::PauliString::from_real)
             .collect()
     }
 
@@ -707,6 +759,7 @@ impl TableauSimulator {
         &self,
         observable: &crate::PauliString,
     ) -> crate::Result<i32> {
+        ensure_real_observable(observable)?;
         self.inner
             .peek_observable_expectation(&observable.inner)
             .map_err(StimError::from)
@@ -727,6 +780,7 @@ impl TableauSimulator {
         observable: &crate::PauliString,
         flip_probability: f64,
     ) -> crate::Result<bool> {
+        ensure_real_observable(observable)?;
         self.inner
             .measure_observable(&observable.inner, flip_probability)
             .map_err(StimError::from)
@@ -747,6 +801,7 @@ impl TableauSimulator {
         observable: &crate::PauliString,
         desired_value: bool,
     ) -> crate::Result<()> {
+        ensure_real_observable(observable)?;
         self.inner
             .postselect_observable(&observable.inner, desired_value)
             .map_err(StimError::from)
@@ -763,7 +818,7 @@ impl TableauSimulator {
     /// impossible for any target.
     pub fn postselect_x(&mut self, targets: &[usize], desired_value: bool) -> crate::Result<()> {
         self.inner
-            .postselect_x(targets, desired_value)
+            .postselect_axis(PauliAxis::X, targets, desired_value)
             .map_err(StimError::from)
     }
 
@@ -778,7 +833,7 @@ impl TableauSimulator {
     /// impossible for any target.
     pub fn postselect_y(&mut self, targets: &[usize], desired_value: bool) -> crate::Result<()> {
         self.inner
-            .postselect_y(targets, desired_value)
+            .postselect_axis(PauliAxis::Y, targets, desired_value)
             .map_err(StimError::from)
     }
 
@@ -793,7 +848,7 @@ impl TableauSimulator {
     /// impossible for any target.
     pub fn postselect_z(&mut self, targets: &[usize], desired_value: bool) -> crate::Result<()> {
         self.inner
-            .postselect_z(targets, desired_value)
+            .postselect_axis(PauliAxis::Z, targets, desired_value)
             .map_err(StimError::from)
     }
 
@@ -817,28 +872,37 @@ impl TableauSimulator {
     /// );
     /// ```
     pub fn measure_kickback(&mut self, target: usize) -> (bool, Option<crate::PauliString>) {
-        let (result, kickback) = self.inner.measure_kickback(target);
-        (
-            result,
-            kickback.map(|inner| crate::PauliString { inner, imag: false }),
-        )
+        self.try_measure_kickback(target)
+            .expect("invalid qubit target")
+    }
+
+    /// Like [`Self::measure_kickback`], returning an error for an invalid target.
+    pub fn try_measure_kickback(
+        &mut self,
+        target: usize,
+    ) -> Result<(bool, Option<crate::PauliString>)> {
+        let (result, kickback) = self.inner.try_measure_kickback(target)?;
+        Ok((result, kickback.map(crate::PauliString::from_real)))
     }
 
     /// Exports the stabilizer state as a dense state vector.
     ///
     /// # Arguments
     ///
-    /// * `endian` - Either `"little"` or `"big"`, controlling the mapping
-    ///   between qubit indices and state-vector indices.
+    /// * `endian` - [`crate::Endian::Little`] makes qubit 0 the least significant
+    ///   bit of each amplitude index. [`crate::Endian::Big`] makes it the most significant bit.
     ///
-    /// # Errors
-    ///
-    /// Returns a [`StimError`](crate::StimError) if the endian string is
-    /// invalid.
+    /// Use [`Self::try_state_vector`] to handle unsupported dimensions.
     pub fn state_vector(&self, endian: crate::Endian) -> Vec<crate::Complex32> {
-        self.current_inverse_tableau()
-            .inverse(false)
-            .to_state_vector(endian)
+        self.try_state_vector(endian)
+            .expect("failed to export dense state vector")
+    }
+
+    /// Returns the state vector or an error when the dense representation is too large.
+    pub fn try_state_vector(&self, endian: crate::Endian) -> Result<Vec<crate::Complex32>> {
+        Ok(crate::common::decode_complex(
+            &self.inner.to_state_vector_data(endian.as_str())?,
+        ))
     }
 
     /// Sets the simulator state from a list of stabilizer generators.
@@ -873,12 +937,12 @@ impl TableauSimulator {
     /// # Arguments
     ///
     /// * `state_vector` - The amplitudes of the state.
-    /// * `endian` - Either `"little"` or `"big"`.
+    /// * `endian` - The qubit order, [`crate::Endian::Little`] or [`crate::Endian::Big`].
     ///
     /// # Errors
     ///
     /// Returns a [`StimError`](crate::StimError) if the vector is not a
-    /// valid stabilizer state or the endian string is invalid.
+    /// valid stabilizer state or contains non-finite amplitudes.
     pub fn set_state_from_state_vector(
         &mut self,
         state_vector: &[crate::Complex32],
@@ -895,15 +959,9 @@ impl TableauSimulator {
         targets: &[usize],
         args: &[f64],
     ) -> crate::Result<()> {
-        let mut circuit = crate::Circuit::new();
-        let gate = crate::Gate::new(gate_name)?;
-        let raw_targets: Vec<u32> = targets
-            .iter()
-            .map(|&target| u32::try_from(target).expect("qubit index should fit into u32"))
-            .collect();
-        circuit.append(gate, &raw_targets, args)?;
-        self.do_circuit(&circuit);
-        Ok(())
+        self.inner
+            .apply_gate(gate_name, targets, args)
+            .map_err(Into::into)
     }
 
     /// Applies the Hadamard gate (`H`, also known as `H_XZ`) to the given targets.
@@ -1204,14 +1262,30 @@ impl FlipSimulator {
         num_qubits: usize,
         seed: u64,
     ) -> Self {
-        Self {
-            inner: stim_cxx::FlipSimulator::new(
+        Self::try_new(
+            batch_size,
+            disable_stabilizer_randomization,
+            num_qubits,
+            seed,
+        )
+        .expect("invalid simulator dimensions")
+    }
+
+    /// Builds a flip simulator, reporting invalid qubit counts or overflowing dimensions.
+    pub fn try_new(
+        batch_size: usize,
+        disable_stabilizer_randomization: bool,
+        num_qubits: usize,
+        seed: u64,
+    ) -> Result<Self> {
+        Ok(Self {
+            inner: stim_cxx::FlipSimulator::try_new(
                 batch_size,
                 disable_stabilizer_randomization,
                 num_qubits,
                 seed,
-            ),
-        }
+            )?,
+        })
     }
 
     /// Returns the number of parallel instances (shots) tracked by the simulator.
@@ -1282,23 +1356,7 @@ impl FlipSimulator {
         qubit_index: isize,
         instance_index: isize,
     ) -> Result<()> {
-        let code = match pauli.into() {
-            crate::PauliValue::Code(value @ 0..=3) => value,
-            crate::PauliValue::Code(_) => {
-                return Err(StimError::new(
-                    "Need pauli in ['I', 'X', 'Y', 'Z', 0, 1, 2, 3, '_'].",
-                ));
-            }
-            crate::PauliValue::Symbol('_') | crate::PauliValue::Symbol('I') => 0,
-            crate::PauliValue::Symbol('X') => 1,
-            crate::PauliValue::Symbol('Y') => 2,
-            crate::PauliValue::Symbol('Z') => 3,
-            crate::PauliValue::Symbol(_) => {
-                return Err(StimError::new(
-                    "Need pauli in ['I', 'X', 'Y', 'Z', 0, 1, 2, 3, '_'].",
-                ));
-            }
-        };
+        let code = pauli.into().code()?;
         self.inner
             .set_pauli_flip(code, qubit_index as i64, instance_index as i64)
             .map_err(StimError::from)
@@ -1332,7 +1390,7 @@ impl FlipSimulator {
             .map(|values| {
                 values
                     .into_iter()
-                    .map(|inner| crate::PauliString { inner, imag: false })
+                    .map(crate::PauliString::from_real)
                     .collect()
             })
             .map_err(StimError::from)
@@ -1346,7 +1404,7 @@ impl FlipSimulator {
     pub fn peek_pauli_flip(&self, instance_index: isize) -> Result<crate::PauliString> {
         self.inner
             .peek_pauli_flip(instance_index as i64)
-            .map(|inner| crate::PauliString { inner, imag: false })
+            .map(crate::PauliString::from_real)
             .map_err(StimError::from)
     }
 
@@ -1377,7 +1435,7 @@ impl FlipSimulator {
             .map(|bit| u8::from(*bit))
             .collect();
         self.inner
-            .append_measurement_flips(data, measurement_flip_data.nrows(), false)
+            .append_measurement_flips(&data, measurement_flip_data.nrows(), false)
             .map_err(StimError::from)
     }
 
@@ -1395,9 +1453,9 @@ impl FlipSimulator {
                 "bit-packed measurement flip rows must all have width ceil(batch_size / 8)",
             ));
         }
-        let data: Vec<u8> = measurement_flip_data.iter().copied().collect();
+        let data = contiguous_slice(measurement_flip_data);
         self.inner
-            .append_measurement_flips(data, measurement_flip_data.nrows(), true)
+            .append_measurement_flips(&data, measurement_flip_data.nrows(), true)
             .map_err(StimError::from)
     }
 
@@ -1419,7 +1477,24 @@ impl FlipSimulator {
     /// assert_eq!(sim.num_observables(), 1);
     /// ```
     pub fn do_circuit(&mut self, circuit: &crate::Circuit) {
-        self.inner.do_circuit(&circuit.inner);
+        self.try_do_circuit(circuit)
+            .expect("circuit simulation failed");
+    }
+
+    /// Applies a circuit and returns invalid record references and other native errors.
+    pub fn try_do_circuit(&mut self, circuit: &crate::Circuit) -> Result<()> {
+        self.inner
+            .try_do_circuit(&circuit.inner)
+            .map_err(Into::into)
+    }
+
+    /// Copies the current state with an independent random stream starting at `seed`.
+    /// [`Clone::clone`] instead copies the current random stream.
+    #[must_use]
+    pub fn copy_with_seed(&self, seed: u64) -> Self {
+        let mut copy = self.clone();
+        copy.inner.reseed(seed);
+        copy
     }
 
     /// Applies a circuit-like operation to the flip simulator.
@@ -1431,21 +1506,12 @@ impl FlipSimulator {
     /// This is the Rust equivalent of Python's `FlipSimulator.do()`.
     pub fn r#do<'a>(&mut self, operation: impl Into<FlipSimulatorOperation<'a>>) -> Result<()> {
         match operation.into() {
-            FlipSimulatorOperation::Circuit(circuit) => {
-                self.do_circuit(circuit);
-                Ok(())
-            }
+            FlipSimulatorOperation::Circuit(circuit) => self.try_do_circuit(circuit),
             FlipSimulatorOperation::Instruction(instruction) => {
-                let mut circuit = crate::Circuit::new();
-                circuit.append_instruction(instruction)?;
-                self.do_circuit(&circuit);
-                Ok(())
+                self.try_do_circuit(&crate::Circuit::from_instruction(instruction)?)
             }
             FlipSimulatorOperation::RepeatBlock(block) => {
-                let mut circuit = crate::Circuit::new();
-                circuit.append_repeat_block(block.repeat_count(), block.body(), block.tag())?;
-                self.do_circuit(&circuit);
-                Ok(())
+                self.try_do_circuit(&crate::Circuit::from_repeat_block(block)?)
             }
         }
     }
@@ -1483,26 +1549,10 @@ impl FlipSimulator {
         if mask.ncols() != self.batch_size() {
             return Err(StimError::new("mask rows must all have width batch_size"));
         }
-        let code = match pauli.into() {
-            crate::PauliValue::Code(value @ 0..=3) => value,
-            crate::PauliValue::Code(_) => {
-                return Err(StimError::new(
-                    "Need pauli in ['I', 'X', 'Y', 'Z', 0, 1, 2, 3, '_'].",
-                ));
-            }
-            crate::PauliValue::Symbol('_') | crate::PauliValue::Symbol('I') => 0,
-            crate::PauliValue::Symbol('X') => 1,
-            crate::PauliValue::Symbol('Y') => 2,
-            crate::PauliValue::Symbol('Z') => 3,
-            crate::PauliValue::Symbol(_) => {
-                return Err(StimError::new(
-                    "Need pauli in ['I', 'X', 'Y', 'Z', 0, 1, 2, 3, '_'].",
-                ));
-            }
-        };
-        let flat: Vec<u8> = mask.iter().map(|b| u8::from(*b)).collect();
+        let code = pauli.into().code()?;
+        let flat = contiguous_slice(mask);
         self.inner
-            .broadcast_pauli_errors(code, flat, mask.nrows(), p)
+            .broadcast_pauli_errors(code, &flat, mask.nrows(), p)
             .map_err(StimError::from)
     }
 
@@ -1521,13 +1571,21 @@ impl FlipSimulator {
             .map_err(StimError::from)
     }
 
+    fn flip_table(&self, kind: FlipTableKind, bit_packed: bool, transpose: bool) -> BitTable {
+        decode_bit_table(
+            self.inner
+                .get_flips(kind, bit_packed, transpose)
+                .expect("invalid simulator dimensions"),
+        )
+    }
+
     /// Returns the accumulated measurement-flip records as a `BitTable`.
     ///
     /// When `bit_packed` is `false`, returns a `BoolMatrix` with shape
     /// `(num_measurements, batch_size)`. When `true`, returns a `PackedMatrix`
     /// with shape `(num_measurements, ceil(batch_size / 8))`.
     pub fn get_measurement_flips(&self, bit_packed: bool) -> BitTable {
-        decode_bit_table(self.inner.get_measurement_flips(bit_packed))
+        self.flip_table(FlipTableKind::Measurements, bit_packed, false)
     }
 
     /// Returns the accumulated detector-flip records as a `BitTable`.
@@ -1535,7 +1593,7 @@ impl FlipSimulator {
     /// Shape conventions are the same as for
     /// [`get_measurement_flips`](Self::get_measurement_flips).
     pub fn get_detector_flips(&self, bit_packed: bool) -> BitTable {
-        decode_bit_table(self.inner.get_detector_flips(bit_packed))
+        self.flip_table(FlipTableKind::Detectors, bit_packed, false)
     }
 
     /// Returns the accumulated observable-flip records as a `BitTable`.
@@ -1543,7 +1601,7 @@ impl FlipSimulator {
     /// Shape conventions are the same as for
     /// [`get_measurement_flips`](Self::get_measurement_flips).
     pub fn get_observable_flips(&self, bit_packed: bool) -> BitTable {
-        decode_bit_table(self.inner.get_observable_flips(bit_packed))
+        self.flip_table(FlipTableKind::Observables, bit_packed, false)
     }
 
     /// Exports the full simulator state as a `FlipSimulatorArrays`.
@@ -1567,56 +1625,26 @@ impl FlipSimulator {
     /// assert!(debug.contains("measurement_flips"));
     /// ```
     pub fn to_ndarray(&self, bit_packed: bool) -> FlipSimulatorArrays {
-        let paulis = self
-            .peek_pauli_flips()
-            .expect("peek_pauli_flips should succeed for current simulator state");
-        let (xs, zs) = if bit_packed {
-            (
-                BitTable::PackedMatrix(
-                    Array2::from_shape_vec(
-                        (paulis.len(), paulis[0].len().div_ceil(8)),
-                        paulis
-                            .iter()
-                            .flat_map(|p| p.to_ndarray_bit_packed().0)
-                            .collect(),
-                    )
-                    .expect("packed X tableau state should be rectangular"),
-                ),
-                BitTable::PackedMatrix(
-                    Array2::from_shape_vec(
-                        (paulis.len(), paulis[0].len().div_ceil(8)),
-                        paulis
-                            .iter()
-                            .flat_map(|p| p.to_ndarray_bit_packed().1)
-                            .collect(),
-                    )
-                    .expect("packed Z tableau state should be rectangular"),
-                ),
-            )
-        } else {
-            (
-                BitTable::BoolMatrix(
-                    Array2::from_shape_vec(
-                        (paulis.len(), paulis[0].len()),
-                        paulis.iter().flat_map(|p| p.to_ndarray().0).collect(),
-                    )
-                    .expect("boolean X tableau state should be rectangular"),
-                ),
-                BitTable::BoolMatrix(
-                    Array2::from_shape_vec(
-                        (paulis.len(), paulis[0].len()),
-                        paulis.iter().flat_map(|p| p.to_ndarray().1).collect(),
-                    )
-                    .expect("boolean Z tableau state should be rectangular"),
-                ),
-            )
-        };
+        self.to_ndarray_with_options(bit_packed, true)
+    }
+
+    /// Exports all five matrices with Stim's `to_numpy` axis convention.
+    ///
+    /// With `transpose = true`, rows are batch instances. Otherwise rows are
+    /// qubits or records. Packing always combines eight adjacent columns per
+    /// byte in little-endian bit order.
+    pub fn to_ndarray_with_options(
+        &self,
+        bit_packed: bool,
+        transpose: bool,
+    ) -> FlipSimulatorArrays {
+        let table = |kind| self.flip_table(kind, bit_packed, transpose);
         FlipSimulatorArrays {
-            xs,
-            zs,
-            measurement_flips: self.get_measurement_flips(bit_packed),
-            detector_flips: self.get_detector_flips(bit_packed),
-            observable_flips: self.get_observable_flips(bit_packed),
+            xs: table(FlipTableKind::X),
+            zs: table(FlipTableKind::Z),
+            measurement_flips: table(FlipTableKind::Measurements),
+            detector_flips: table(FlipTableKind::Detectors),
+            observable_flips: table(FlipTableKind::Observables),
         }
     }
 }
@@ -1647,6 +1675,7 @@ impl fmt::Debug for FlipSimulator {
 /// [`CircuitInstruction`](crate::CircuitInstruction), and
 /// [`CircuitRepeatBlock`](crate::CircuitRepeatBlock), so those types can
 /// be passed directly to `FlipSimulator::do()`.
+#[derive(Debug)]
 pub enum FlipSimulatorOperation<'a> {
     /// Apply an entire circuit.
     Circuit(&'a crate::Circuit),
@@ -1681,6 +1710,7 @@ impl<'a> From<&'a crate::CircuitRepeatBlock> for FlipSimulatorOperation<'a> {
 /// [`CircuitInstruction`](crate::CircuitInstruction), and
 /// [`CircuitRepeatBlock`](crate::CircuitRepeatBlock), so those types can
 /// be passed directly to `TableauSimulator::do()`.
+#[derive(Debug)]
 pub enum TableauSimulatorOperation<'a> {
     /// Apply an entire circuit.
     Circuit(&'a crate::Circuit),
@@ -1725,17 +1755,6 @@ impl fmt::Debug for MeasurementSampler {
 }
 
 impl DetectorSampler {
-    /// Creates a detector sampler for the given circuit with an explicit PRNG seed.
-    ///
-    /// # Arguments
-    ///
-    /// * `circuit` - The stabilizer circuit to sample detector events from.
-    ///   Must contain `DETECTOR` instructions.
-    /// * `seed` - Deterministic PRNG seed. Same caveats about cross-version
-    ///   and cross-architecture consistency apply as for other Stim simulators.
-    ///
-    /// # Examples
-    ///
     /// Returns the number of detector bits produced per shot.
     ///
     /// Equals the number of `DETECTOR` instructions in the circuit.
@@ -1746,7 +1765,7 @@ impl DetectorSampler {
 
     /// Returns the number of observable bits produced per shot.
     ///
-    /// Equals the number of distinct `OBSERVABLE_INCLUDE` indices in the circuit.
+    /// One past the highest observable index, or zero when there are none.
     #[must_use]
     pub fn num_observables(&self) -> u64 {
         self.inner.num_observables()
@@ -1759,6 +1778,42 @@ impl DetectorSampler {
     #[must_use]
     pub fn sample_bit_packed(&mut self, shots: u64) -> Vec<u8> {
         self.inner.sample_bit_packed(shots)
+    }
+
+    /// Samples packed detector events, returning any native simulation error.
+    pub fn try_sample_bit_packed(&mut self, shots: u64) -> Result<Vec<u8>> {
+        Ok(self.inner.try_sample_packed(shots, ObservableMode::Omit)?.0)
+    }
+
+    /// Samples detector and observable bits in a single packed row per shot.
+    /// Set `prepend` to put observables first. Otherwise they follow detectors
+    /// immediately, without padding between the two groups.
+    pub fn sample_bit_packed_with_observables(
+        &mut self,
+        shots: u64,
+        prepend: bool,
+    ) -> Result<Vec<u8>> {
+        let mode = if prepend {
+            ObservableMode::Prepend
+        } else {
+            ObservableMode::Append
+        };
+        Ok(self.inner.try_sample_packed(shots, mode)?.0)
+    }
+
+    /// Writes both events and observable flips to a single file.
+    /// With `prepend` set to false, observables follow the detectors.
+    pub fn sample_write_with_observables(
+        &mut self,
+        shots: u64,
+        filepath: impl AsRef<Path>,
+        format: ShotDataFormat,
+        prepend: bool,
+    ) -> Result<()> {
+        let path = shot_path(filepath.as_ref(), "filepath")?;
+        self.inner
+            .sample_write_with_options(shots, path, format.as_str(), "", "01", prepend, !prepend)
+            .map_err(Into::into)
     }
 
     /// Samples observable-flip data in bit-packed form.
@@ -1786,7 +1841,7 @@ impl DetectorSampler {
     pub fn sample(&mut self, shots: u64) -> Array2<bool> {
         let packed = self.sample_bit_packed(shots);
         let num_detectors = self.num_detectors() as usize;
-        unpack_rows_array(&packed, num_detectors)
+        unpack_rows_array(&packed, shots as usize, num_detectors)
     }
 
     /// Writes detector-event samples directly to a file.
@@ -1795,8 +1850,8 @@ impl DetectorSampler {
     ///
     /// * `shots` - Number of times to sample.
     /// * `filepath` - File path to write results to.
-    /// * `format_name` - Output format (`"01"`, `"b8"`, `"r8"`, `"ptb64"`,
-    ///   `"hits"`, `"dets"`).
+    /// * `format_name` - A [`ShotDataFormat`]. [`ShotDataFormat::Ptb64`] requires
+    ///   a multiple of 64 shots.
     ///
     /// # Errors
     ///
@@ -1820,10 +1875,7 @@ impl DetectorSampler {
         filepath: impl AsRef<Path>,
         format_name: ShotDataFormat,
     ) -> Result<()> {
-        let path = filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("filepath must be valid UTF-8"))?;
+        let path = shot_path(filepath.as_ref(), "filepath")?;
         self.inner
             .sample_write(shots, path, format_name.as_str())
             .map_err(StimError::from)
@@ -1865,14 +1917,8 @@ impl DetectorSampler {
         obs_filepath: impl AsRef<Path>,
         obs_format_name: ShotDataFormat,
     ) -> Result<()> {
-        let dets_path = dets_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("detector filepath must be valid UTF-8"))?;
-        let obs_path = obs_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("observable filepath must be valid UTF-8"))?;
+        let dets_path = shot_path(dets_filepath.as_ref(), "detector filepath")?;
+        let obs_path = shot_path(obs_filepath.as_ref(), "observable filepath")?;
         self.inner
             .sample_write_separate_observables(
                 shots,
@@ -1926,8 +1972,8 @@ impl DetectorSampler {
         let num_detectors = self.num_detectors() as usize;
         let num_observables = self.num_observables() as usize;
         (
-            unpack_rows_array(&dets, num_detectors),
-            unpack_rows_array(&obs, num_observables),
+            unpack_rows_array(&dets, shots as usize, num_detectors),
+            unpack_rows_array(&obs, shots as usize, num_observables),
         )
     }
 
@@ -1938,9 +1984,7 @@ impl DetectorSampler {
     /// come first, followed by detector columns.
     #[must_use]
     pub fn sample_prepend_observables(&mut self, shots: u64) -> Array2<bool> {
-        let (dets, obs) = self.sample_separate_observables(shots);
-        ndarray::concatenate(ndarray::Axis(1), &[obs.view(), dets.view()])
-            .expect("observable/detector arrays should share shot dimension")
+        self.sample_with_observables(shots, true)
     }
 
     /// Samples detector events with observable flips appended.
@@ -1950,9 +1994,18 @@ impl DetectorSampler {
     /// come first, followed by observable columns.
     #[must_use]
     pub fn sample_append_observables(&mut self, shots: u64) -> Array2<bool> {
-        let (dets, obs) = self.sample_separate_observables(shots);
-        ndarray::concatenate(ndarray::Axis(1), &[dets.view(), obs.view()])
-            .expect("detector/observable arrays should share shot dimension")
+        self.sample_with_observables(shots, false)
+    }
+
+    fn sample_with_observables(&mut self, shots: u64, prepend: bool) -> Array2<bool> {
+        let data = self
+            .sample_bit_packed_with_observables(shots, prepend)
+            .expect("detector sampling failed");
+        unpack_rows_array(
+            &data,
+            shots as usize,
+            (self.num_detectors() + self.num_observables()) as usize,
+        )
     }
 }
 
@@ -1965,10 +2018,20 @@ impl fmt::Debug for DetectorSampler {
     }
 }
 
+impl fmt::Debug for DemSampler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DemSampler")
+            .field("num_detectors", &self.num_detectors())
+            .field("num_observables", &self.num_observables())
+            .field("num_errors", &self.num_errors())
+            .finish()
+    }
+}
+
 impl DemSampler {
     /// Returns the number of detector bits produced per DEM sample.
     ///
-    /// Equals the number of distinct detector indices referenced by the model.
+    /// One past the highest absolute detector index, or zero when there are none.
     #[must_use]
     pub fn num_detectors(&self) -> u64 {
         self.inner.num_detectors()
@@ -1976,7 +2039,7 @@ impl DemSampler {
 
     /// Returns the number of observable bits produced per DEM sample.
     ///
-    /// Equals the number of distinct observable indices referenced by the model.
+    /// One past the highest observable index, or zero when there are none.
     #[must_use]
     pub fn num_observables(&self) -> u64 {
         self.inner.num_observables()
@@ -2012,6 +2075,21 @@ impl DemSampler {
         (batch.detectors, batch.observables, batch.errors)
     }
 
+    /// Samples or replays packed shots. When `return_errors` is false, the
+    /// third vector is empty and the large error table stays in native memory.
+    /// A replay requires exactly `shots * ceil(num_errors / 8)` bytes.
+    pub fn try_sample_bit_packed(
+        &mut self,
+        shots: u64,
+        recorded_errors: Option<&[u8]>,
+        return_errors: bool,
+    ) -> Result<PackedDemBatch> {
+        let batch = self
+            .inner
+            .try_sample_packed(shots, recorded_errors, return_errors)?;
+        Ok((batch.detectors, batch.observables, batch.errors))
+    }
+
     /// Samples the DEM's error mechanisms and returns unpacked boolean matrices.
     ///
     /// Returns `(detectors, observables, errors)` where each is an
@@ -2030,11 +2108,20 @@ impl DemSampler {
     /// ```
     #[must_use]
     pub fn sample(&mut self, shots: u64) -> UnpackedDemBatch {
-        let (detectors, observables, errors) = self.sample_bit_packed(shots);
+        let batch = self.sample_bit_packed(shots);
+        self.unpack_batch(batch, shots)
+    }
+
+    fn unpack_batch(&self, batch: PackedDemBatch, shots: u64) -> UnpackedDemBatch {
+        let (detectors, observables, errors) = batch;
         (
-            unpack_rows_array(&detectors, self.num_detectors() as usize),
-            unpack_rows_array(&observables, self.num_observables() as usize),
-            unpack_rows_array(&errors, self.num_errors() as usize),
+            unpack_rows_array(&detectors, shots as usize, self.num_detectors() as usize),
+            unpack_rows_array(
+                &observables,
+                shots as usize,
+                self.num_observables() as usize,
+            ),
+            unpack_rows_array(&errors, shots as usize, self.num_errors() as usize),
         )
     }
 
@@ -2049,8 +2136,8 @@ impl DemSampler {
         recorded_errors: &[u8],
         shots: u64,
     ) -> PackedDemBatch {
-        let batch = self.inner.sample_bit_packed_replay(recorded_errors, shots);
-        (batch.detectors, batch.observables, batch.errors)
+        self.try_sample_bit_packed(shots, Some(recorded_errors), true)
+            .expect("invalid DEM replay")
     }
 
     /// Replays previously recorded errors and returns unpacked boolean results.
@@ -2073,13 +2160,60 @@ impl DemSampler {
     /// ```
     #[must_use]
     pub fn sample_replay(&mut self, recorded_errors: &[u8], shots: u64) -> UnpackedDemBatch {
-        let (detectors, observables, errors) =
-            self.sample_bit_packed_replay(recorded_errors, shots);
-        (
-            unpack_rows_array(&detectors, self.num_detectors() as usize),
-            unpack_rows_array(&observables, self.num_observables() as usize),
-            unpack_rows_array(&errors, self.num_errors() as usize),
-        )
+        let batch = self.sample_bit_packed_replay(recorded_errors, shots);
+        self.unpack_batch(batch, shots)
+    }
+
+    /// Writes any combination of detector, observable, and error records.
+    /// Each file is a path and its format. Omit an output with `None`.
+    /// Supplying `replay` reads error records instead of generating new errors.
+    /// All supplied paths must be distinct.
+    pub fn sample_write_with_options(
+        &mut self,
+        shots: u64,
+        detectors: Option<(&Path, ShotDataFormat)>,
+        observables: Option<(&Path, ShotDataFormat)>,
+        errors: Option<(&Path, ShotDataFormat)>,
+        replay: Option<(&Path, ShotDataFormat)>,
+    ) -> Result<()> {
+        fn file<'a>(
+            option: Option<(&'a Path, ShotDataFormat)>,
+            name: &str,
+        ) -> Result<(&'a str, &'static str)> {
+            match option {
+                Some((path, format)) => Ok((shot_path(path, name)?, format.as_str())),
+                None => Ok(("", "01")),
+            }
+        }
+        let (dets, dets_format) = file(detectors, "detector filepath")?;
+        let (obs, obs_format) = file(observables, "observable filepath")?;
+        let (err, err_format) = file(errors, "error filepath")?;
+        if let Some((path, format)) = replay {
+            self.inner.sample_write_replay(
+                shots,
+                dets,
+                dets_format,
+                obs,
+                obs_format,
+                err,
+                err_format,
+                errors.is_some(),
+                shot_path(path, "replay error filepath")?,
+                format.as_str(),
+            )?;
+        } else {
+            self.inner.sample_write(
+                shots,
+                dets,
+                dets_format,
+                obs,
+                obs_format,
+                err,
+                err_format,
+                errors.is_some(),
+            )?;
+        }
+        Ok(())
     }
 
     /// Writes sampled detector and observable data to separate files.
@@ -2095,26 +2229,13 @@ impl DemSampler {
         obs_filepath: impl AsRef<Path>,
         obs_format_name: ShotDataFormat,
     ) -> Result<()> {
-        let dets_path = dets_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("detector filepath must be valid UTF-8"))?;
-        let obs_path = obs_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("observable filepath must be valid UTF-8"))?;
-        self.inner
-            .sample_write(
-                shots,
-                dets_path,
-                dets_format_name.as_str(),
-                obs_path,
-                obs_format_name.as_str(),
-                "",
-                "01",
-                false,
-            )
-            .map_err(StimError::from)
+        self.sample_write_with_options(
+            shots,
+            Some((dets_filepath.as_ref(), dets_format_name)),
+            Some((obs_filepath.as_ref(), obs_format_name)),
+            None,
+            None,
+        )
     }
 
     /// Writes sampled detector, observable, and error data to separate files.
@@ -2122,6 +2243,7 @@ impl DemSampler {
     /// # Errors
     ///
     /// Returns a [`StimError`](crate::StimError) on I/O or encoding failure.
+    #[allow(clippy::too_many_arguments)]
     pub fn sample_write_with_errors(
         &mut self,
         shots: u64,
@@ -2132,30 +2254,13 @@ impl DemSampler {
         err_filepath: impl AsRef<Path>,
         err_format_name: ShotDataFormat,
     ) -> Result<()> {
-        let dets_path = dets_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("detector filepath must be valid UTF-8"))?;
-        let obs_path = obs_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("observable filepath must be valid UTF-8"))?;
-        let err_path = err_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("error filepath must be valid UTF-8"))?;
-        self.inner
-            .sample_write(
-                shots,
-                dets_path,
-                dets_format_name.as_str(),
-                obs_path,
-                obs_format_name.as_str(),
-                err_path,
-                err_format_name.as_str(),
-                true,
-            )
-            .map_err(StimError::from)
+        self.sample_write_with_options(
+            shots,
+            Some((dets_filepath.as_ref(), dets_format_name)),
+            Some((obs_filepath.as_ref(), obs_format_name)),
+            Some((err_filepath.as_ref(), err_format_name)),
+            None,
+        )
     }
 
     /// Replays recorded errors from a file and writes detector/observable outputs.
@@ -2163,6 +2268,7 @@ impl DemSampler {
     /// # Errors
     ///
     /// Returns a [`StimError`](crate::StimError) on I/O or encoding failure.
+    #[allow(clippy::too_many_arguments)]
     pub fn sample_write_replay(
         &mut self,
         shots: u64,
@@ -2173,32 +2279,13 @@ impl DemSampler {
         replay_err_filepath: impl AsRef<Path>,
         replay_err_format_name: ShotDataFormat,
     ) -> Result<()> {
-        let dets_path = dets_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("detector filepath must be valid UTF-8"))?;
-        let obs_path = obs_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("observable filepath must be valid UTF-8"))?;
-        let replay_path = replay_err_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("replay error filepath must be valid UTF-8"))?;
-        self.inner
-            .sample_write_replay(
-                shots,
-                dets_path,
-                dets_format_name.as_str(),
-                obs_path,
-                obs_format_name.as_str(),
-                "",
-                "01",
-                false,
-                replay_path,
-                replay_err_format_name.as_str(),
-            )
-            .map_err(StimError::from)
+        self.sample_write_with_options(
+            shots,
+            Some((dets_filepath.as_ref(), dets_format_name)),
+            Some((obs_filepath.as_ref(), obs_format_name)),
+            None,
+            Some((replay_err_filepath.as_ref(), replay_err_format_name)),
+        )
     }
 
     /// Replays recorded errors from a file and writes all three outputs
@@ -2207,6 +2294,7 @@ impl DemSampler {
     /// # Errors
     ///
     /// Returns a [`StimError`](crate::StimError) on I/O or encoding failure.
+    #[allow(clippy::too_many_arguments)]
     pub fn sample_write_replay_with_errors(
         &mut self,
         shots: u64,
@@ -2219,53 +2307,17 @@ impl DemSampler {
         replay_err_filepath: impl AsRef<Path>,
         replay_err_format_name: ShotDataFormat,
     ) -> Result<()> {
-        let dets_path = dets_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("detector filepath must be valid UTF-8"))?;
-        let obs_path = obs_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("observable filepath must be valid UTF-8"))?;
-        let err_path = err_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("error filepath must be valid UTF-8"))?;
-        let replay_path = replay_err_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("replay error filepath must be valid UTF-8"))?;
-        self.inner
-            .sample_write_replay(
-                shots,
-                dets_path,
-                dets_format_name.as_str(),
-                obs_path,
-                obs_format_name.as_str(),
-                err_path,
-                err_format_name.as_str(),
-                true,
-                replay_path,
-                replay_err_format_name.as_str(),
-            )
-            .map_err(StimError::from)
+        self.sample_write_with_options(
+            shots,
+            Some((dets_filepath.as_ref(), dets_format_name)),
+            Some((obs_filepath.as_ref(), obs_format_name)),
+            Some((err_filepath.as_ref(), err_format_name)),
+            Some((replay_err_filepath.as_ref(), replay_err_format_name)),
+        )
     }
 }
 
 impl MeasurementsToDetectionEventsConverter {
-    /// Creates a compiled measurements-to-detection-events converter.
-    ///
-    /// The converter uses a noiseless reference sample, collected from the
-    /// circuit during initialization, as the baseline for determining
-    /// expected detector values.
-    ///
-    /// # Arguments
-    ///
-    /// * `circuit` - The circuit whose detector definitions drive the conversion.
-    /// * `skip_reference_sample` - When `true`, the reference sample is all
-    ///   zeros instead of being collected from the circuit. Only use this when
-    ///   the all-zero result is a valid noiseless outcome.
-    ///
     /// Converts measurement data into detection events (and optionally observable flips).
     ///
     /// This is the primary conversion entry point, combining the behavior of
@@ -2283,8 +2335,8 @@ impl MeasurementsToDetectionEventsConverter {
     /// * `sweep_bits` - Optional boolean matrix of shape `(num_shots, num_sweep_bits)`.
     ///   Used for `sweep[k]` controls in the circuit.
     /// * `separate_observables` - When `true`, return observables as a separate array.
-    /// * `append_observables` - When `true` and `separate_observables` is `false`,
-    ///   observable bits are appended after detector bits in the output.
+    /// * `append_observables` - Append observables after detector bits in the
+    ///   first matrix, even when also returning a separate observable matrix.
     ///
     /// # Examples
     ///
@@ -2293,7 +2345,7 @@ impl MeasurementsToDetectionEventsConverter {
     ///     "X 0\nM 0 1\nDETECTOR rec[-1]\nDETECTOR rec[-2]\nOBSERVABLE_INCLUDE(0) rec[-2]"
     ///         .parse()
     ///         .unwrap();
-    /// let mut converter = circuit.compile_m2d_converter(false);
+    /// let converter = circuit.compile_m2d_converter(false);
     /// let converted = converter
     ///     .convert(
     ///         ndarray::array![[true, false], [false, false]].view(),
@@ -2311,26 +2363,81 @@ impl MeasurementsToDetectionEventsConverter {
     /// );
     /// ```
     pub fn convert(
-        &mut self,
+        &self,
         measurements: ArrayView2<'_, bool>,
         sweep_bits: Option<ArrayView2<'_, bool>>,
         separate_observables: bool,
         append_observables: bool,
     ) -> Result<ConvertedMeasurements> {
-        match (sweep_bits, separate_observables) {
-            (Some(sweep_bits), true) => self
-                .convert_measurements_and_sweep_bits_separate_observables(measurements, sweep_bits)
-                .map(|(dets, obs)| ConvertedMeasurements::DetectionEventsAndObservables(dets, obs)),
-            (Some(sweep_bits), false) => self
-                .convert_measurements_and_sweep_bits(measurements, sweep_bits, append_observables)
-                .map(ConvertedMeasurements::DetectionEvents),
-            (None, true) => self
-                .convert_measurements_separate_observables(measurements)
-                .map(|(dets, obs)| ConvertedMeasurements::DetectionEventsAndObservables(dets, obs)),
-            (None, false) => self
-                .convert_measurements(measurements, append_observables)
-                .map(ConvertedMeasurements::DetectionEvents),
-        }
+        let (dets, obs) = self.convert_arrays(
+            measurements,
+            sweep_bits,
+            separate_observables,
+            append_observables,
+        )?;
+        Ok(if separate_observables {
+            ConvertedMeasurements::DetectionEventsAndObservables(dets, obs)
+        } else {
+            ConvertedMeasurements::DetectionEvents(dets)
+        })
+    }
+
+    fn convert_arrays(
+        &self,
+        measurements: ArrayView2<'_, bool>,
+        sweep_bits: Option<ArrayView2<'_, bool>>,
+        separate: bool,
+        append: bool,
+    ) -> Result<UnpackedObservablePair> {
+        let shots = measurements.nrows();
+        let sweeps = sweep_bits.map(|sweep| {
+            if sweep.nrows() != shots {
+                return Err(StimError::new(format!(
+                    "expected equal shot counts for measurements and sweep bits, got {shots} and {}",
+                    sweep.nrows()
+                )));
+            }
+            pack_rows_array(sweep, self.num_sweep_bits() as usize)
+        }).transpose()?;
+        let packed = pack_rows_array(measurements, self.num_measurements() as usize)?;
+        let (dets, obs) = self.try_convert_bit_packed(
+            &packed,
+            sweeps.as_deref(),
+            shots as u64,
+            separate,
+            append,
+        )?;
+        let obs_count = self.num_observables() as usize;
+        let bits = self.num_detectors() as usize + if append { obs_count } else { 0 };
+        Ok((
+            unpack_rows_array(&dets, shots, bits),
+            unpack_rows_array(&obs, shots, if separate { obs_count } else { 0 }),
+        ))
+    }
+
+    /// Converts little-endian, independently padded packed rows. Both inputs
+    /// must contain exactly `shots * ceil(bits_per_shot / 8)` bytes.
+    /// With `separate_observables`, the second vector holds observable flips.
+    /// With `append_observables`, the first vector includes them after the
+    /// detectors. Both options may be enabled together.
+    /// Returns an error for malformed input or an invalid circuit.
+    pub fn try_convert_bit_packed(
+        &self,
+        measurements: &[u8],
+        sweep_bits: Option<&[u8]>,
+        shots: u64,
+        separate_observables: bool,
+        append_observables: bool,
+    ) -> Result<PackedObservablePair> {
+        let mode = match (separate_observables, append_observables) {
+            (true, true) => ObservableMode::SeparateAndAppend,
+            (true, false) => ObservableMode::Separate,
+            (false, true) => ObservableMode::Append,
+            (false, false) => ObservableMode::Omit,
+        };
+        self.inner
+            .try_convert_packed(measurements, sweep_bits, shots, mode)
+            .map_err(Into::into)
     }
 
     /// Converts bit-packed measurement data into bit-packed detector-event data.
@@ -2348,7 +2455,7 @@ impl MeasurementsToDetectionEventsConverter {
     /// ```
     /// let circuit: stim::Circuit =
     ///     "X 0\nM 0\nDETECTOR rec[-1]\nOBSERVABLE_INCLUDE(0) rec[-1]".parse().unwrap();
-    /// let mut converter = circuit.compile_m2d_converter(false);
+    /// let converter = circuit.compile_m2d_converter(false);
     /// assert_eq!(
     ///     converter.convert_measurements_bit_packed(&[0b0, 0b1], 2, false),
     ///     vec![0b1, 0b0]
@@ -2359,7 +2466,7 @@ impl MeasurementsToDetectionEventsConverter {
     /// );
     /// ```
     pub fn convert_measurements_bit_packed(
-        &mut self,
+        &self,
         measurements: &[u8],
         shots: u64,
         append_observables: bool,
@@ -2371,7 +2478,7 @@ impl MeasurementsToDetectionEventsConverter {
     /// Converts bit-packed measurements plus bit-packed sweep bits into
     /// bit-packed detector-event data.
     pub fn convert_measurements_and_sweep_bits_bit_packed(
-        &mut self,
+        &self,
         measurements: &[u8],
         sweep_bits: &[u8],
         shots: u64,
@@ -2388,24 +2495,13 @@ impl MeasurementsToDetectionEventsConverter {
     /// Converts bit-packed measurements plus sweep bits, returning bit-packed
     /// detectors and observables as a separate `(detectors, observables)` pair.
     pub fn convert_measurements_and_sweep_bits_bit_packed_separate_observables(
-        &mut self,
+        &self,
         measurements: &[u8],
         sweep_bits: &[u8],
         shots: u64,
     ) -> PackedObservablePair {
-        (
-            self.convert_measurements_and_sweep_bits_bit_packed(
-                measurements,
-                sweep_bits,
-                shots,
-                false,
-            ),
-            self.inner.convert_observables_with_sweep_bits_bit_packed(
-                measurements,
-                sweep_bits,
-                shots,
-            ),
-        )
+        self.try_convert_bit_packed(measurements, Some(sweep_bits), shots, true, false)
+            .expect("measurement conversion failed")
     }
 
     /// Converts unpacked measurements plus unpacked sweep bits into
@@ -2417,29 +2513,14 @@ impl MeasurementsToDetectionEventsConverter {
     /// `measurements` and `sweep_bits` differ, or if the column widths
     /// do not match expectations.
     pub fn convert_measurements_and_sweep_bits(
-        &mut self,
+        &self,
         measurements: ArrayView2<'_, bool>,
         sweep_bits: ArrayView2<'_, bool>,
         append_observables: bool,
     ) -> Result<Array2<bool>> {
-        if measurements.nrows() != sweep_bits.nrows() {
-            return Err(StimError::new(format!(
-                "expected equal shot counts for measurements and sweep bits, got {} and {}",
-                measurements.nrows(),
-                sweep_bits.nrows()
-            )));
-        }
-        let packed_measurements = pack_rows_array(measurements, self.num_measurements() as usize)?;
-        let packed_sweep_bits = pack_rows_array(sweep_bits, self.num_sweep_bits() as usize)?;
-        let converted = self.convert_measurements_and_sweep_bits_bit_packed(
-            &packed_measurements,
-            &packed_sweep_bits,
-            measurements.nrows() as u64,
-            append_observables,
-        );
-        let bit_len = self.num_detectors() as usize
-            + self.num_observables() as usize * usize::from(append_observables);
-        Ok(unpack_rows_array(&converted, bit_len))
+        Ok(self
+            .convert_arrays(measurements, Some(sweep_bits), false, append_observables)?
+            .0)
     }
 
     /// Converts unpacked measurements plus sweep bits, returning unpacked
@@ -2450,42 +2531,22 @@ impl MeasurementsToDetectionEventsConverter {
     /// Returns a [`StimError`](crate::StimError) if the shot counts of
     /// `measurements` and `sweep_bits` differ.
     pub fn convert_measurements_and_sweep_bits_separate_observables(
-        &mut self,
+        &self,
         measurements: ArrayView2<'_, bool>,
         sweep_bits: ArrayView2<'_, bool>,
     ) -> Result<UnpackedObservablePair> {
-        if measurements.nrows() != sweep_bits.nrows() {
-            return Err(StimError::new(format!(
-                "expected equal shot counts for measurements and sweep bits, got {} and {}",
-                measurements.nrows(),
-                sweep_bits.nrows()
-            )));
-        }
-        let packed_measurements = pack_rows_array(measurements, self.num_measurements() as usize)?;
-        let packed_sweep_bits = pack_rows_array(sweep_bits, self.num_sweep_bits() as usize)?;
-        let (dets, obs) = self.convert_measurements_and_sweep_bits_bit_packed_separate_observables(
-            &packed_measurements,
-            &packed_sweep_bits,
-            measurements.nrows() as u64,
-        );
-        Ok((
-            unpack_rows_array(&dets, self.num_detectors() as usize),
-            unpack_rows_array(&obs, self.num_observables() as usize),
-        ))
+        self.convert_arrays(measurements, Some(sweep_bits), true, false)
     }
 
     /// Converts bit-packed measurements, returning bit-packed detectors and
     /// observables as a separate `(detectors, observables)` pair.
     pub fn convert_measurements_bit_packed_separate_observables(
-        &mut self,
+        &self,
         measurements: &[u8],
         shots: u64,
     ) -> PackedObservablePair {
-        (
-            self.convert_measurements_bit_packed(measurements, shots, false),
-            self.inner
-                .convert_observables_bit_packed(measurements, shots),
-        )
+        self.try_convert_bit_packed(measurements, None, shots, true, false)
+            .expect("measurement conversion failed")
     }
 
     /// Converts unpacked measurements into unpacked detector-event data.
@@ -2495,19 +2556,13 @@ impl MeasurementsToDetectionEventsConverter {
     /// Returns a [`StimError`](crate::StimError) if the column width of
     /// `measurements` does not match [`num_measurements`](Self::num_measurements).
     pub fn convert_measurements(
-        &mut self,
+        &self,
         measurements: ArrayView2<'_, bool>,
         append_observables: bool,
     ) -> Result<Array2<bool>> {
-        let packed = pack_rows_array(measurements, self.num_measurements() as usize)?;
-        let converted = self.convert_measurements_bit_packed(
-            &packed,
-            measurements.nrows() as u64,
-            append_observables,
-        );
-        let bit_len = self.num_detectors() as usize
-            + self.num_observables() as usize * usize::from(append_observables);
-        Ok(unpack_rows_array(&converted, bit_len))
+        Ok(self
+            .convert_arrays(measurements, None, false, append_observables)?
+            .0)
     }
 
     /// Converts unpacked measurements, returning unpacked detectors and
@@ -2518,18 +2573,10 @@ impl MeasurementsToDetectionEventsConverter {
     /// Returns a [`StimError`](crate::StimError) if the column width of
     /// `measurements` does not match [`num_measurements`](Self::num_measurements).
     pub fn convert_measurements_separate_observables(
-        &mut self,
+        &self,
         measurements: ArrayView2<'_, bool>,
     ) -> Result<UnpackedObservablePair> {
-        let packed = pack_rows_array(measurements, self.num_measurements() as usize)?;
-        let (dets, obs) = self.convert_measurements_bit_packed_separate_observables(
-            &packed,
-            measurements.nrows() as u64,
-        );
-        Ok((
-            unpack_rows_array(&dets, self.num_detectors() as usize),
-            unpack_rows_array(&obs, self.num_observables() as usize),
-        ))
+        self.convert_arrays(measurements, None, true, false)
     }
 
     /// Returns the number of measurement bits consumed per shot during conversion.
@@ -2580,15 +2627,17 @@ impl MeasurementsToDetectionEventsConverter {
     ///
     /// # Errors
     ///
-    /// Returns a [`StimError`](crate::StimError) if any file path is not valid
-    /// UTF-8 or an I/O error occurs.
+    /// Paths must be distinct and valid UTF-8. File conversion cannot write
+    /// [`ShotDataFormat::Ptb64`] or read zero-width `B8`, `R8` or `Ptb64` records.
+    /// These checks run before opening the outputs. A subsequent read or write
+    /// failure can leave partial output.
     ///
     /// # Examples
     ///
     /// ```
     /// let circuit: stim::Circuit =
     ///     "X 0\nM 0\nDETECTOR rec[-1]\nOBSERVABLE_INCLUDE(0) rec[-1]".parse().unwrap();
-    /// let mut converter = circuit.compile_m2d_converter(false);
+    /// let converter = circuit.compile_m2d_converter(false);
     ///
     /// let measurements_path = std::env::temp_dir().join("stim-rs-m2d-measurements.01");
     /// let detections_path = std::env::temp_dir().join("stim-rs-m2d-detections.01");
@@ -2612,8 +2661,9 @@ impl MeasurementsToDetectionEventsConverter {
     /// std::fs::remove_file(measurements_path).unwrap();
     /// std::fs::remove_file(detections_path).unwrap();
     /// ```
+    #[allow(clippy::too_many_arguments)]
     pub fn convert_file<SweepPath, ObsPath>(
-        &mut self,
+        &self,
         measurements_filepath: impl AsRef<Path>,
         measurements_format: ShotDataFormat,
         sweep_bits_filepath: Option<SweepPath>,
@@ -2628,30 +2678,19 @@ impl MeasurementsToDetectionEventsConverter {
         SweepPath: AsRef<Path>,
         ObsPath: AsRef<Path>,
     {
-        let measurements_path = measurements_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("measurement filepath must be valid UTF-8"))?;
+        let measurements_path = shot_path(measurements_filepath.as_ref(), "measurement filepath")?;
         let sweep_bits_path = sweep_bits_filepath
             .as_ref()
-            .map(|path| {
-                path.as_ref()
-                    .to_str()
-                    .ok_or_else(|| StimError::new("sweep-bit filepath must be valid UTF-8"))
-            })
+            .map(|path| shot_path(path.as_ref(), "sweep-bit filepath"))
             .transpose()?
             .unwrap_or("");
-        let detection_events_path = detection_events_filepath
-            .as_ref()
-            .to_str()
-            .ok_or_else(|| StimError::new("detection-event filepath must be valid UTF-8"))?;
+        let detection_events_path = shot_path(
+            detection_events_filepath.as_ref(),
+            "detection-event filepath",
+        )?;
         let obs_out_path = obs_out_filepath
             .as_ref()
-            .map(|path| {
-                path.as_ref()
-                    .to_str()
-                    .ok_or_else(|| StimError::new("observable filepath must be valid UTF-8"))
-            })
+            .map(|path| shot_path(path.as_ref(), "observable filepath"))
             .transpose()?
             .unwrap_or("");
         self.inner
@@ -2683,8 +2722,9 @@ impl fmt::Debug for MeasurementsToDetectionEventsConverter {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_util::{bool_matrix, unique_temp_path, unpack_rows};
+    use std::fs;
     use std::str::FromStr;
-    use std::{fs, path::PathBuf, time::SystemTime};
 
     use ndarray::Array2;
 
@@ -2693,32 +2733,6 @@ mod tests {
         Circuit, CircuitInstruction, CircuitRepeatBlock, ConvertedMeasurements, DetectorErrorModel,
         PauliString, Tableau,
     };
-
-    fn bool_matrix(rows: Vec<Vec<bool>>) -> Array2<bool> {
-        let nrows = rows.len();
-        let ncols = rows.first().map_or(0, Vec::len);
-        Array2::from_shape_vec((nrows, ncols), rows.into_iter().flatten().collect())
-            .expect("rows should be rectangular")
-    }
-
-    fn unique_temp_path(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("time should move forward")
-            .as_nanos();
-        std::env::temp_dir().join(format!("stim-rs-{name}-{nanos}.01"))
-    }
-
-    fn unpack_rows(packed: &[u8], bits_per_row: usize) -> Vec<Vec<bool>> {
-        packed
-            .iter()
-            .map(|byte| {
-                (0..bits_per_row)
-                    .map(|bit| ((byte >> bit) & 1) == 1)
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    }
 
     fn render_01(rows: &[Vec<bool>]) -> String {
         let mut text = String::new();
@@ -2750,10 +2764,12 @@ mod tests {
         let sampler = circuit.compile_sampler(false);
         let detector_sampler = circuit.compile_detector_sampler();
         let converter = circuit.compile_m2d_converter(false);
+        let dem_sampler = circuit.detector_error_model().unwrap().compile_sampler();
 
         assert!(format!("{sampler:?}").contains("MeasurementSampler"));
         assert!(format!("{detector_sampler:?}").contains("DetectorSampler"));
         assert!(format!("{converter:?}").contains("MeasurementsToDetectionEventsConverter"));
+        assert!(format!("{dem_sampler:?}").contains("DemSampler"));
     }
 
     #[test]
@@ -3310,7 +3326,7 @@ mod tests {
 
     #[test]
     fn m2d_converter_converts_packed_and_unpacked_measurements() {
-        let mut converter = m2d_circuit().compile_m2d_converter(false);
+        let converter = m2d_circuit().compile_m2d_converter(false);
 
         assert_eq!(converter.num_measurements(), 1);
         assert_eq!(converter.num_detectors(), 1);
@@ -3355,7 +3371,7 @@ mod tests {
 
     #[test]
     fn m2d_converter_supports_sweep_bits_in_packed_and_unpacked_forms() {
-        let mut converter = sweep_m2d_circuit().compile_m2d_converter(false);
+        let converter = sweep_m2d_circuit().compile_m2d_converter(false);
 
         assert_eq!(converter.num_measurements(), 1);
         assert_eq!(converter.num_detectors(), 1);
@@ -3435,7 +3451,7 @@ mod tests {
         let detections_path = unique_temp_path("m2d-detections");
         let appended_path = unique_temp_path("m2d-appended");
         let obs_path = unique_temp_path("m2d-obs");
-        let mut converter = sweep_m2d_circuit().compile_m2d_converter(false);
+        let converter = sweep_m2d_circuit().compile_m2d_converter(false);
 
         fs::write(&measurements_path, "0\n1\n0\n1\n").expect("measurement file should write");
         fs::write(&sweep_bits_path, "0\n0\n1\n1\n").expect("sweep-bit file should write");
@@ -3493,7 +3509,7 @@ mod tests {
 
     #[test]
     fn m2d_converter_convert_matches_existing_unpacked_helpers() {
-        let mut converter = m2d_circuit().compile_m2d_converter(false);
+        let converter = m2d_circuit().compile_m2d_converter(false);
 
         assert_eq!(
             converter
@@ -3522,7 +3538,7 @@ mod tests {
             )
         );
 
-        let mut converter = sweep_m2d_circuit().compile_m2d_converter(false);
+        let converter = sweep_m2d_circuit().compile_m2d_converter(false);
         assert_eq!(
             converter
                 .convert(
@@ -3868,7 +3884,7 @@ mod tests {
         }
 
         let sweep_circuit = sweep_m2d_circuit();
-        let mut converter = sweep_circuit.compile_m2d_converter(false);
+        let converter = sweep_circuit.compile_m2d_converter(false);
         assert_eq!(
             converter
                 .convert(
@@ -3911,7 +3927,7 @@ mod tests {
         let measurements_path = unique_temp_path("m2d-no-sweep-measurements");
         let detections_path = unique_temp_path("m2d-no-sweep-detections");
         fs::write(&measurements_path, "0\n1\n").unwrap();
-        let mut converter = m2d_circuit().compile_m2d_converter(false);
+        let converter = m2d_circuit().compile_m2d_converter(false);
         converter
             .convert_file(
                 &measurements_path,

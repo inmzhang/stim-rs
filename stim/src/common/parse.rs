@@ -1,22 +1,21 @@
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
-use super::{Result, StimError};
+use crate::{Result, StimError};
 
-pub fn decode_measurement_solution(text: String) -> Result<Option<Vec<i32>>> {
-    if text == "!" {
-        return Ok(None);
+pub(crate) fn detector_indices(
+    only: Option<&[u64]>,
+    count: impl FnOnce() -> u64,
+) -> Result<Cow<'_, [u64]>> {
+    if let Some(indices) = only {
+        return Ok(Cow::Borrowed(indices));
     }
-    if text.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-
-    text.split(',')
-        .map(|part| {
-            part.parse::<i32>()
-                .map_err(|_| StimError::new("invalid measurement solution index from stim-cxx"))
-        })
-        .collect::<Result<Vec<_>>>()
-        .map(Some)
+    let n = count();
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(usize::try_from(n).map_err(|_| StimError::new("too many detectors"))?)
+        .map_err(|_| StimError::new("too many detectors to list their coordinates"))?;
+    indices.extend(0..n);
+    Ok(Cow::Owned(indices))
 }
 
 pub fn coordinate_entries_to_map(
@@ -30,15 +29,10 @@ pub fn coordinate_entries_to_map(
 
 #[cfg(test)]
 mod tests {
-    use super::{coordinate_entries_to_map, decode_measurement_solution};
+    use super::coordinate_entries_to_map;
 
     #[test]
-    fn parse_helpers_accept_empty_markers_and_blank_lines() {
-        assert_eq!(decode_measurement_solution("!".to_string()).unwrap(), None);
-        assert_eq!(
-            decode_measurement_solution(String::new()).unwrap(),
-            Some(Vec::new())
-        );
+    fn coordinates_preserve_indices() {
         assert_eq!(
             coordinate_entries_to_map(vec![stim_cxx::CoordinateEntryData {
                 index: 4,

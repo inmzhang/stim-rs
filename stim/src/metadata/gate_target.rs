@@ -61,11 +61,31 @@ pub struct GateTarget {
     data: u32,
 }
 
+/// An instruction target supplied as a checked [`GateTarget`] or a raw qubit index.
+pub trait TryIntoGateTarget {
+    /// Checks the 24-bit limit before encoding a raw qubit index.
+    fn try_into_gate_target(self) -> Result<GateTarget>;
+}
+
+impl TryIntoGateTarget for u32 {
+    fn try_into_gate_target(self) -> Result<GateTarget> {
+        GateTarget::qubit(self, false)
+    }
+}
+
+impl TryIntoGateTarget for GateTarget {
+    fn try_into_gate_target(self) -> Result<GateTarget> {
+        Ok(self)
+    }
+}
+
+impl<T: Copy + TryIntoGateTarget> TryIntoGateTarget for &T {
+    fn try_into_gate_target(self) -> Result<GateTarget> {
+        (*self).try_into_gate_target()
+    }
+}
+
 impl GateTarget {
-    /// Creates a gate target from a qubit index, an existing `GateTarget`, or any
-    /// type that implements `Into<GateTarget>`.
-    ///
-    /// When given a `u32`, this creates a plain (non-inverted) qubit target. When
     #[must_use]
     pub(crate) const fn from_raw_data(data: u32) -> Self {
         Self { data }
@@ -107,6 +127,9 @@ impl GateTarget {
             None => (false, text),
         };
 
+        if inverted && (rest.starts_with("rec[") || rest.starts_with("sweep[")) {
+            return Err(StimError::new("cannot invert a classical target"));
+        }
         if let Some(rest) = rest.strip_prefix("rec[-") {
             let lookback = rest
                 .strip_suffix(']')
@@ -221,7 +244,7 @@ impl GateTarget {
 
     /// Creates a `rec[-k]` target.
     pub fn rec(lookback: i32) -> Result<Self> {
-        if !(-(1 << 24)..0).contains(&lookback) {
+        if !(-(TARGET_VALUE_MASK as i32)..0).contains(&lookback) {
             return Err(StimError::new("need -16777215 <= lookback <= -1"));
         }
         Ok(Self {
@@ -243,6 +266,39 @@ impl GateTarget {
         Self {
             data: TARGET_COMBINER,
         }
+    }
+
+    /// Interleaves Pauli factors with combiners for an `MPP` or `SPP` instruction.
+    /// Inversions cancel in pairs. An identity product has no valid target encoding.
+    pub fn combined_paulis(
+        paulis: impl IntoIterator<Item = Self>,
+        mut invert: bool,
+    ) -> Result<Vec<Self>> {
+        let mut result = Vec::new();
+        for mut factor in paulis {
+            if !factor.is_pauli_target() {
+                return Err(StimError::new(
+                    "expected X, Y or Z targets in a Pauli product",
+                ));
+            }
+            if !result.is_empty() {
+                result.push(Self::combiner());
+            }
+            invert ^= factor.is_inverted_result_target();
+            factor.data &= !TARGET_INVERTED_BIT;
+            result.push(factor);
+        }
+        Self::finish_product(result, invert)
+    }
+
+    fn finish_product(mut result: Vec<Self>, invert: bool) -> Result<Vec<Self>> {
+        let first = result
+            .first_mut()
+            .ok_or_else(|| StimError::new("identity Pauli product"))?;
+        if invert {
+            first.data |= TARGET_INVERTED_BIT;
+        }
+        Ok(result)
     }
 
     /// Returns the underlying packed Stim target encoding.
@@ -386,41 +442,134 @@ impl GateTarget {
     /// Returns the canonical Stim text form of the target.
     #[must_use]
     pub fn target_str(self) -> String {
-        if self.is_combiner() {
-            return "*".to_string();
-        }
-
-        let mut result = String::new();
-        if self.is_inverted_result_target() {
-            result.push('!');
-        }
-        if self.is_x_target() {
-            result.push('X');
-        } else if self.is_y_target() {
-            result.push('Y');
-        } else if self.is_z_target() {
-            result.push('Z');
-        }
-
-        if self.is_measurement_record_target() {
-            result.push_str(&format!("rec[{}]", self.value()));
-        } else if self.is_sweep_bit_target() {
-            result.push_str(&format!("sweep[{}]", self.value()));
-        } else {
-            result.push_str(&(self.data & TARGET_VALUE_MASK).to_string());
-        }
-        result
+        self.to_string()
     }
 }
 
+impl crate::PauliString {
+    /// Encodes a non-identity Pauli string for `MPP` or `SPP`.
+    /// A negative phase toggles `invert`. Imaginary phases are rejected.
+    ///
+    /// ```
+    /// let p: stim::PauliString = "-X_Z".parse()?;
+    /// let mut c = stim::Circuit::new();
+    /// c.append_gate_targets(stim::Gate::MPP, &p.to_combined_pauli_targets(false)?, &[])?;
+    /// assert_eq!(c.to_string(), "MPP !X0*Z2");
+    /// # Ok::<(), stim::StimError>(())
+    /// ```
+    pub fn to_combined_pauli_targets(&self, invert: bool) -> Result<Vec<GateTarget>> {
+        if self.has_imaginary_phase() {
+            return Err(StimError::new("imaginary phase in Pauli product"));
+        }
+        let (xs, zs) = self.as_packed_bits();
+        let mut targets = Vec::with_capacity((self.weight() * 2).saturating_sub(1));
+        for (byte, (&x, &z)) in xs.iter().zip(zs).enumerate() {
+            let mut active = x | z;
+            while active != 0 {
+                let bit = active.trailing_zeros();
+                let q = byte * 8 + bit as usize;
+                if q > TARGET_VALUE_MASK as usize {
+                    return Err(StimError::new("Pauli index exceeds Stim's target range"));
+                }
+                let basis = ((u32::from(x) >> bit) & 1) << 30 | ((u32::from(z) >> bit) & 1) << 29;
+                if !targets.is_empty() {
+                    targets.push(GateTarget::combiner());
+                }
+                targets.push(GateTarget::from_raw_data(q as u32 | basis));
+                active &= active - 1;
+            }
+        }
+        GateTarget::finish_product(targets, invert ^ (self.sign() < 0))
+    }
+}
+
+/// Converts a known 24-bit index. Use [`GateTarget::qubit`] for untrusted indices.
 impl From<u32> for GateTarget {
     fn from(value: u32) -> Self {
         Self::qubit(value, false).expect("raw qubit target should fit within Stim target range")
     }
 }
 
+impl Display for GateTarget {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if self.is_combiner() {
+            return f.write_str("*");
+        }
+        if self.is_inverted_result_target() {
+            f.write_str("!")?;
+        }
+        if self.is_pauli_target() {
+            write!(f, "{}", self.pauli_type())?;
+        }
+        if self.is_measurement_record_target() {
+            write!(f, "rec[{}]", self.value())
+        } else if self.is_sweep_bit_target() {
+            write!(f, "sweep[{}]", self.value())
+        } else {
+            write!(f, "{}", self.value())
+        }
+    }
+}
+
+impl fmt::Debug for GateTarget {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if self.is_combiner() {
+            return f.write_str("stim::GateTarget::combiner()");
+        }
+        if self.is_measurement_record_target() {
+            return write!(f, "stim::GateTarget::rec({}).unwrap()", self.value());
+        }
+        if self.is_sweep_bit_target() {
+            return write!(f, "stim::GateTarget::sweep_bit({}).unwrap()", self.value());
+        }
+
+        let prefix = match self.pauli_type() {
+            'I' => "qubit",
+            'X' => "x",
+            'Y' => "y",
+            'Z' => "z",
+            _ => unreachable!(),
+        };
+        write!(
+            f,
+            "stim::GateTarget::{prefix}({}, {}).unwrap()",
+            self.value(),
+            self.is_inverted_result_target()
+        )
+    }
+}
+
+impl FromStr for GateTarget {
+    type Err = StimError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse_text(s)
+    }
+}
+
+fn ensure_target_value_range(value: u32) -> Result<()> {
+    if value == (value & TARGET_VALUE_MASK) {
+        Ok(())
+    } else {
+        Err(StimError::new(format!(
+            "target value {value} exceeds maximum {}",
+            TARGET_VALUE_MASK
+        )))
+    }
+}
+
+fn parse_u24(text: &str) -> Result<u32> {
+    if text.starts_with('+') {
+        return Err(StimError::new("expected an unsigned target without a sign"));
+    }
+    let value: u32 = text
+        .parse()
+        .map_err(|_| StimError::new(format!("expected integer target value, got {text:?}")))?;
+    ensure_target_value_range(value)?;
+    Ok(value)
+}
+
 #[cfg(test)]
-#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::GateTarget;
     use std::collections::{BTreeSet, HashSet};
@@ -656,7 +805,7 @@ mod tests {
 
     #[test]
     fn target_rec_rejects_non_negative_and_out_of_range_lookbacks() {
-        for invalid in [0, 1, -(1 << 30)] {
+        for invalid in [0, 1, -(1 << 24), -(1 << 30)] {
             let error = target_rec(invalid).expect_err("invalid lookback should fail");
             assert!(error.message().contains("need -16777215 <= lookback <= -1"));
         }
@@ -861,78 +1010,4 @@ mod tests {
             GateTarget::qubit(5, true).unwrap()
         );
     }
-}
-
-impl Display for GateTarget {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.target_str())
-    }
-}
-
-impl fmt::Debug for GateTarget {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        if self.is_combiner() {
-            return f.write_str("stim::GateTarget::combiner()");
-        }
-        if self.is_qubit_target() && !self.is_inverted_result_target() {
-            return write!(
-                f,
-                "stim::GateTarget::qubit({}, false).unwrap()",
-                self.value()
-            );
-        }
-        if self.is_qubit_target() && self.is_inverted_result_target() {
-            return write!(
-                f,
-                "stim::GateTarget::qubit({}, true).unwrap()",
-                self.value()
-            );
-        }
-        if self.is_measurement_record_target() {
-            return write!(f, "stim::GateTarget::rec({}).unwrap()", self.value());
-        }
-        if self.is_sweep_bit_target() {
-            return write!(f, "stim::GateTarget::sweep_bit({}).unwrap()", self.value());
-        }
-
-        let prefix = match self.pauli_type() {
-            'X' => "x",
-            'Y' => "y",
-            'Z' => "z",
-            _ => unreachable!(),
-        };
-        write!(
-            f,
-            "stim::GateTarget::{prefix}({}, {}).unwrap()",
-            self.value(),
-            self.is_inverted_result_target()
-        )
-    }
-}
-
-impl FromStr for GateTarget {
-    type Err = StimError;
-
-    fn from_str(s: &str) -> Result<Self> {
-        Self::parse_text(s)
-    }
-}
-
-fn ensure_target_value_range(value: u32) -> Result<()> {
-    if value == (value & TARGET_VALUE_MASK) {
-        Ok(())
-    } else {
-        Err(StimError::new(format!(
-            "target value {value} exceeds maximum {}",
-            TARGET_VALUE_MASK
-        )))
-    }
-}
-
-fn parse_u24(text: &str) -> Result<u32> {
-    let value: u32 = text
-        .parse()
-        .map_err(|_| StimError::new(format!("expected integer target value, got {text:?}")))?;
-    ensure_target_value_range(value)?;
-    Ok(value)
 }
