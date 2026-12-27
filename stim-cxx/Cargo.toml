@@ -1,7 +1,8 @@
 [package]
 name = "stim-cxx"
-version = "0.4.5"
-edition = "2024"
+version = "0.5.0"
+edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -13,15 +14,24 @@ links = "stimrs-cxx"
 keywords = ["quantum", "stim", "ffi", "bindings", "cxx"]
 categories = ["external-ffi-bindings", "simulation", "science"]
 include = [
-    "Cargo.toml",
-    "README.md",
-    "build.rs",
-    "prebuilt-sha256.txt",
-    "include/**",
-    "src/**",
-    "vendor/stim/LICENSE",
-    "vendor/stim/file_lists/**",
-    "vendor/stim/src/**",
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE",
+    "/build.rs",
+    "/upstream.toml",
+    "/prebuilt-sha256.txt",
+    "/include/**",
+    "/src/**",
+    "/tests/**",
+    "/vendor/stim/LICENSE",
+    "/vendor/stim/file_lists/source_files_no_main",
+    "/vendor/stim/src/**/*.cc",
+    "/vendor/stim/src/**/*.h",
+    "/vendor/stim/src/**/*.inl",
+    "!/vendor/stim/src/main.cc",
+    "!**/*.test.*",
+    "!**/*.perf.*",
+    "!**/*.pybind.*",
 ]
 
 [package.metadata.docs.rs]
@@ -35,6 +45,4 @@ path = "src/lib.rs"
 cxx = "1.0.205"
 
 [build-dependencies]
-cxx-build = "1.0.205"
-
-[dev-dependencies]
+cxx-build = { version = "1.0.205", features = ["parallel"] }

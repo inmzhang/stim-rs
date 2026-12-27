@@ -24,12 +24,17 @@ pub struct PauliStringIterator {
     pub(crate) inner: stim_cxx::PauliStringIterator,
 }
 
+impl std::fmt::Debug for PauliStringIterator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PauliStringIterator")
+            .finish_non_exhaustive()
+    }
+}
+
 impl Iterator for PauliStringIterator {
     type Item = crate::PauliString;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner
-            .next()
-            .map(|inner| crate::PauliString { inner, imag: false })
+        self.inner.next().map(crate::PauliString::from_real)
     }
 }

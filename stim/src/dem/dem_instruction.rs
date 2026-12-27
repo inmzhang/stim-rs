@@ -1,7 +1,7 @@
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 
-use crate::{DemTarget, DetectorErrorModel, Result, StimError};
+use crate::{DemItem, DemTarget, DetectorErrorModel, Result, StimError};
 
 /// A detector error model instruction kind.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -24,8 +24,12 @@ impl DemInstructionType {
             Self::Repeat => "repeat",
         }
     }
+}
 
-    pub(crate) fn from_name(name: &str) -> Result<Self> {
+impl FromStr for DemInstructionType {
+    type Err = StimError;
+
+    fn from_str(name: &str) -> Result<Self> {
         match name {
             "error" => Ok(Self::Error),
             "shift_detectors" => Ok(Self::ShiftDetectors),
@@ -136,6 +140,23 @@ impl fmt::Debug for DemInstructionTarget {
     }
 }
 
+pub(super) fn encode_dem_targets(
+    kind: DemInstructionType,
+    targets: impl IntoIterator<Item = impl Into<DemInstructionTarget>>,
+) -> Result<Vec<u64>> {
+    let shift = kind == DemInstructionType::ShiftDetectors;
+    targets
+        .into_iter()
+        .map(|t| match t.into() {
+            DemInstructionTarget::DemTarget(target) if !shift => Ok(target.raw_data()),
+            DemInstructionTarget::RelativeOffset(value) if shift => Ok(value),
+            _ => Err(StimError::new(
+                "only shift_detectors takes an integer offset",
+            )),
+        })
+        .collect()
+}
+
 /// An instruction from a detector error model (DEM).
 ///
 /// A detector error model is Stim's compact representation of the
@@ -177,7 +198,7 @@ impl fmt::Debug for DemInstructionTarget {
 /// ).expect("valid instruction");
 /// assert_eq!(inst.to_string(), "error(0.125) D5 L2");
 /// ```
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct DemInstruction {
     instruction_type: DemInstructionType,
     tag: String,
@@ -221,7 +242,7 @@ impl DemInstruction {
             args: args.into_iter().collect(),
             targets: targets.into_iter().map(Into::into).collect(),
         };
-        instruction.validate()?;
+        instruction.append_to(&mut stim_cxx::DetectorErrorModel::new())?;
         Ok(instruction)
     }
 
@@ -245,27 +266,47 @@ impl DemInstruction {
     /// assert_eq!(inst.to_string(), "error(0.125) D5 L6 ^ D4");
     /// ```
     fn parse_text(text: &str) -> Result<Self> {
-        let normalized = DetectorErrorModel::from_str(text)?.to_string();
-        if normalized.is_empty() {
+        let model = DetectorErrorModel::from_str(text)?;
+        if model.is_empty() {
             return Err(StimError::new(
                 "expected a single detector error model instruction, got empty text",
             ));
         }
-        if normalized.starts_with("repeat ") {
-            return Err(StimError::new(
-                "DemInstruction cannot represent DEM repeat blocks",
-            ));
-        }
-        if normalized.lines().count() != 1 {
+        if model.len() != 1 {
             return Err(StimError::new(
                 "expected a single detector error model instruction",
             ));
         }
+        match model.top_level_item(0) {
+            DemItem::Instruction(inst) => Ok(inst),
+            DemItem::RepeatBlock(_) => Err(StimError::new(
+                "DemInstruction cannot represent DEM repeat blocks",
+            )),
+        }
+    }
 
-        let (head, tail) = split_head_and_tail(&normalized);
-        let (instruction_type, tag, args) = parse_head(head)?;
-        let targets = parse_targets(tail)?;
-        Self::new(instruction_type, args, targets, tag)
+    pub(super) fn from_native(item: stim_cxx::DemTopLevelItemData) -> Self {
+        let instruction_type = item
+            .instruction_type
+            .parse::<DemInstructionType>()
+            .expect("unknown native Stim DEM instruction");
+        let targets = item
+            .targets
+            .into_iter()
+            .map(|raw| {
+                if instruction_type == DemInstructionType::ShiftDetectors {
+                    DemInstructionTarget::RelativeOffset(raw)
+                } else {
+                    DemInstructionTarget::DemTarget(DemTarget::from_raw_data(raw))
+                }
+            })
+            .collect();
+        Self {
+            instruction_type,
+            tag: item.tag,
+            args: item.args,
+            targets,
+        }
     }
 
     /// Returns the instruction type.
@@ -372,9 +413,16 @@ impl DemInstruction {
         groups
     }
 
-    fn validate(&self) -> Result<()> {
-        let _ = DetectorErrorModel::from_str(&self.to_string())?;
-        Ok(())
+    pub(super) fn append_to(&self, model: &mut stim_cxx::DetectorErrorModel) -> Result<()> {
+        let targets = encode_dem_targets(self.instruction_type, self.targets.iter().copied())?;
+        model
+            .append_instruction(
+                self.instruction_type.name(),
+                &self.args,
+                &targets,
+                &self.tag,
+            )
+            .map_err(Into::into)
     }
 
     fn fmt_repr(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -399,6 +447,12 @@ impl DemInstruction {
     }
 }
 
+impl PartialEq for DemInstruction {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
 impl Eq for DemInstruction {}
 
 impl PartialOrd for DemInstruction {
@@ -412,7 +466,7 @@ impl Ord for DemInstruction {
         self.instruction_type
             .cmp(&other.instruction_type)
             .then_with(|| self.tag.cmp(&other.tag))
-            .then_with(|| compare_f64_slices(&self.args, &other.args))
+            .then_with(|| crate::common::compare_f64_slices(&self.args, &other.args))
             .then_with(|| self.targets.cmp(&other.targets))
     }
 }
@@ -421,9 +475,7 @@ impl std::hash::Hash for DemInstruction {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.instruction_type.hash(state);
         self.tag.hash(state);
-        for arg in &self.args {
-            arg.to_bits().hash(state);
-        }
+        crate::common::hash_f64_slice(&self.args, state);
         self.targets.hash(state);
     }
 }
@@ -431,19 +483,8 @@ impl std::hash::Hash for DemInstruction {
 impl Display for DemInstruction {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(self.instruction_type.name())?;
-        if !self.tag.is_empty() {
-            write!(f, "[{}]", self.tag)?;
-        }
-        if !self.args.is_empty() {
-            f.write_str("(")?;
-            for (index, arg) in self.args.iter().enumerate() {
-                if index > 0 {
-                    f.write_str(",")?;
-                }
-                write!(f, "{arg}")?;
-            }
-            f.write_str(")")?;
-        }
+        crate::common::write_tag(f, &self.tag)?;
+        crate::common::write_parens_args(f, &self.args)?;
         for target in &self.targets {
             write!(f, " {target}")?;
         }
@@ -463,89 +504,6 @@ impl FromStr for DemInstruction {
     fn from_str(s: &str) -> Result<Self> {
         Self::parse_text(s)
     }
-}
-
-fn parse_head(head: &str) -> Result<(DemInstructionType, String, Vec<f64>)> {
-    let name_end = head.find(['[', '(']).unwrap_or(head.len());
-    let instruction_type = &head[..name_end];
-    let mut rest = &head[name_end..];
-    let mut tag = String::new();
-    let mut args = Vec::new();
-
-    if let Some(after_open) = rest.strip_prefix('[') {
-        let close = after_open
-            .find(']')
-            .ok_or_else(|| StimError::new("unterminated DEM instruction tag"))?;
-        tag = after_open[..close].to_string();
-        rest = &after_open[close + 1..];
-    }
-
-    if let Some(after_open) = rest.strip_prefix('(') {
-        let close = after_open
-            .find(')')
-            .ok_or_else(|| StimError::new("unterminated DEM instruction argument list"))?;
-        let raw_args = &after_open[..close];
-        if !raw_args.is_empty() {
-            args = raw_args
-                .split(',')
-                .map(|arg| {
-                    arg.trim()
-                        .parse::<f64>()
-                        .map_err(|_| StimError::new(format!("invalid DEM arg: {arg}")))
-                })
-                .collect::<Result<Vec<_>>>()?;
-        }
-    }
-
-    Ok((DemInstructionType::from_name(instruction_type)?, tag, args))
-}
-
-fn parse_targets(text: &str) -> Result<Vec<DemInstructionTarget>> {
-    text.split_whitespace()
-        .map(|token| {
-            token
-                .parse::<DemTarget>()
-                .map(DemInstructionTarget::from)
-                .or_else(|_| {
-                    token
-                        .parse::<u64>()
-                        .map(DemInstructionTarget::from)
-                        .map_err(|_| {
-                            StimError::new(format!(
-                                "failed to parse DEM instruction target: {token}"
-                            ))
-                        })
-                })
-        })
-        .collect()
-}
-
-fn split_head_and_tail(text: &str) -> (&str, &str) {
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    for (index, ch) in text.char_indices() {
-        match ch {
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            ' ' if paren_depth == 0 && bracket_depth == 0 => {
-                return (&text[..index], &text[index + 1..]);
-            }
-            _ => {}
-        }
-    }
-    (text, "")
-}
-
-fn compare_f64_slices(left: &[f64], right: &[f64]) -> std::cmp::Ordering {
-    for (l, r) in left.iter().zip(right.iter()) {
-        let cmp = l.to_bits().cmp(&r.to_bits());
-        if cmp != std::cmp::Ordering::Equal {
-            return cmp;
-        }
-    }
-    left.len().cmp(&right.len())
 }
 
 #[cfg(test)]
@@ -764,22 +722,9 @@ mod tests {
             DemInstruction::new(DemInstructionType::ShiftDetectors, [1.0], [5u64], "").unwrap();
         assert!(format!("{shifted:?}").contains("[5]"));
 
-        let unterminated_tag = parse_head("error[tag").unwrap_err();
-        assert!(
-            unterminated_tag
-                .message()
-                .contains("unterminated DEM instruction tag")
-        );
-        let bad_target = parse_targets("bad").unwrap_err();
-        assert!(
-            bad_target
-                .message()
-                .contains("failed to parse DEM instruction target")
-        );
-        assert_eq!(
-            split_head_and_tail("shift_detectors"),
-            ("shift_detectors", "")
-        );
+        assert!("error[tag".parse::<DemInstruction>().is_err());
+        assert!("error(0.5) bad".parse::<DemInstruction>().is_err());
+        assert!("shift_detectors".parse::<DemInstruction>().is_err());
 
         let low = DemInstruction::new(
             DemInstructionType::Error,
@@ -802,7 +747,8 @@ mod tests {
     fn dem_instruction_type_helpers_cover_repeat_display_and_error() {
         assert_eq!(DemInstructionType::Repeat.name(), "repeat");
         assert_eq!(DemInstructionType::Detector.to_string(), "detector");
-        assert!(DemInstructionType::from_name("mystery").is_err());
+        assert!("mystery".parse::<DemInstructionType>().is_err());
+        assert_eq!("repeat".parse(), Ok(DemInstructionType::Repeat));
     }
 
     #[test]

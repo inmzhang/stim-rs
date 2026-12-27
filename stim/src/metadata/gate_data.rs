@@ -5,6 +5,20 @@ use ndarray::Array2;
 
 use crate::{Flow, Result, StimError, Tableau};
 
+// Gate flags are immutable for the lifetime of the linked Stim library.
+macro_rules! gate_predicates {
+    ($($predicate:ident),+ $(,)?) => {
+        $(
+            #[must_use]
+            pub fn $predicate(self) -> bool {
+                use std::sync::OnceLock;
+                static VALUES: [OnceLock<bool>; Gate::ALL.len()] = [const { OnceLock::new() }; Gate::ALL.len()];
+                *VALUES[self as usize].get_or_init(|| self.data().$predicate())
+            }
+        )+
+    };
+}
+
 macro_rules! stim_gates {
     ($($variant:ident => $name:literal),+ $(,)?) => {
         /// A canonical Stim gate identifier.
@@ -20,7 +34,7 @@ macro_rules! stim_gates {
             ];
 
             pub fn new(name: &str) -> Result<Self> {
-                GateData::new(name).map(|data| data.gate())
+                Self::from_canonical_name(name).map_or_else(|| GateData::new(name).map(|data| data.gate()), Ok)
             }
 
             #[must_use]
@@ -52,49 +66,9 @@ macro_rules! stim_gates {
                 self.data().num_parens_arguments_range()
             }
 
-            #[must_use]
-            pub fn is_noisy_gate(self) -> bool {
-                self.data().is_noisy_gate()
-            }
-
-            #[must_use]
-            pub fn is_reset(self) -> bool {
-                self.data().is_reset()
-            }
-
-            #[must_use]
-            pub fn is_single_qubit_gate(self) -> bool {
-                self.data().is_single_qubit_gate()
-            }
-
-            #[must_use]
-            pub fn is_symmetric_gate(self) -> bool {
-                self.data().is_symmetric_gate()
-            }
-
-            #[must_use]
-            pub fn is_two_qubit_gate(self) -> bool {
-                self.data().is_two_qubit_gate()
-            }
-
-            #[must_use]
-            pub fn is_unitary(self) -> bool {
-                self.data().is_unitary()
-            }
-
-            #[must_use]
-            pub fn produces_measurements(self) -> bool {
-                self.data().produces_measurements()
-            }
-
-            #[must_use]
-            pub fn takes_measurement_record_targets(self) -> bool {
-                self.data().takes_measurement_record_targets()
-            }
-
-            #[must_use]
-            pub fn takes_pauli_targets(self) -> bool {
-                self.data().takes_pauli_targets()
+            gate_predicates! {
+                is_noisy_gate, is_reset, is_single_qubit_gate, is_symmetric_gate, is_two_qubit_gate,
+                is_unitary, produces_measurements, takes_measurement_record_targets, takes_pauli_targets,
             }
 
             #[must_use]
@@ -578,11 +552,12 @@ impl GateData {
     pub fn flows(&self) -> Option<Vec<Flow>> {
         let flows = self
             .inner
-            .flows()
+            .flow_data()
+            .expect("reading gate flows failed")
             .into_iter()
-            .map(Flow::from_canonical_text)
+            .map(Flow::from_data)
             .collect::<Vec<_>>();
-        if flows.is_empty() { None } else { Some(flows) }
+        (!flows.is_empty()).then_some(flows)
     }
 
     /// Returns the Clifford tableau of the gate, or `None` if the gate is not unitary.
@@ -632,13 +607,10 @@ impl GateData {
     /// ```
     #[must_use]
     pub fn unitary_matrix(&self) -> Option<Array2<crate::Complex32>> {
-        self.tableau().map(|tableau| {
-            let matrix = tableau.to_unitary_matrix(crate::Endian::Big);
-            let nrows = matrix.len();
-            let ncols = matrix.first().map_or(0, Vec::len);
-            Array2::from_shape_vec((nrows, ncols), matrix.into_iter().flatten().collect())
-                .expect("unitary gate matrices should be rectangular")
-        })
+        let tableau = self.tableau()?;
+        let flat = tableau.to_unitary_matrix_flat(crate::Endian::Big).ok()?;
+        let width = 1usize << tableau.num_qubits();
+        Array2::from_shape_vec((width, width), flat).ok()
     }
 
     /// Returns the inverse of the gate, or `None` if the gate has no inverse.
@@ -767,11 +739,29 @@ impl FromStr for GateData {
 
 impl PartialEq for GateData {
     fn eq(&self, other: &Self) -> bool {
-        self.name() == other.name()
+        self.gate == other.gate
     }
 }
 
 impl Eq for GateData {}
+
+impl PartialOrd for GateData {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for GateData {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.gate.cmp(&other.gate)
+    }
+}
+
+impl std::hash::Hash for GateData {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.gate.hash(state);
+    }
+}
 
 impl Display for GateData {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {

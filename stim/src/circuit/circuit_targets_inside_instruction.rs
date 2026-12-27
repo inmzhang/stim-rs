@@ -49,7 +49,7 @@ pub use crate::GateTargetWithCoords;
 /// ```
 ///
 /// [`CircuitErrorLocation`]: crate::CircuitErrorLocation
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct CircuitTargetsInsideInstruction {
     gate: String,
     tag: String,
@@ -164,6 +164,12 @@ impl CircuitTargetsInsideInstruction {
     }
 }
 
+impl PartialEq for CircuitTargetsInsideInstruction {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
 impl Eq for CircuitTargetsInsideInstruction {}
 
 impl PartialOrd for CircuitTargetsInsideInstruction {
@@ -177,7 +183,7 @@ impl Ord for CircuitTargetsInsideInstruction {
         self.gate
             .cmp(&other.gate)
             .then_with(|| self.tag.cmp(&other.tag))
-            .then_with(|| compare_f64_slices(&self.args, &other.args))
+            .then_with(|| crate::common::compare_f64_slices(&self.args, &other.args))
             .then_with(|| self.target_range_start.cmp(&other.target_range_start))
             .then_with(|| self.target_range_end.cmp(&other.target_range_end))
             .then_with(|| self.targets_in_range.cmp(&other.targets_in_range))
@@ -188,9 +194,7 @@ impl Hash for CircuitTargetsInsideInstruction {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.gate.hash(state);
         self.tag.hash(state);
-        for arg in &self.args {
-            arg.to_bits().hash(state);
-        }
+        crate::common::hash_f64_slice(&self.args, state);
         self.target_range_start.hash(state);
         self.target_range_end.hash(state);
         self.targets_in_range.hash(state);
@@ -200,25 +204,16 @@ impl Hash for CircuitTargetsInsideInstruction {
 impl Display for CircuitTargetsInsideInstruction {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(&self.gate)?;
-        if !self.tag.is_empty() {
-            write!(f, "[{}]", self.tag)?;
-        }
-        if !self.args.is_empty() {
-            f.write_str("(")?;
-            for (index, arg) in self.args.iter().enumerate() {
-                if index > 0 {
-                    f.write_str(",")?;
-                }
-                write!(f, "{arg}")?;
-            }
-            f.write_str(")")?;
-        }
+        crate::common::write_tag(f, &self.tag)?;
+        crate::common::write_parens_args(f, &self.args)?;
+        let mut was_combiner = false;
         for target in &self.targets_in_range {
-            if target.gate_target().is_combiner() {
-                write!(f, "{target}")?;
-            } else {
-                write!(f, " {target}")?;
+            let combiner = target.gate_target().is_combiner();
+            if !combiner && !was_combiner {
+                f.write_str(" ")?;
             }
+            write!(f, "{target}")?;
+            was_combiner = combiner;
         }
         Ok(())
     }
@@ -244,16 +239,6 @@ impl fmt::Debug for CircuitTargetsInsideInstruction {
         }
         f.write_str("))")
     }
-}
-
-fn compare_f64_slices(left: &[f64], right: &[f64]) -> std::cmp::Ordering {
-    for (l, r) in left.iter().zip(right.iter()) {
-        let cmp = l.to_bits().cmp(&r.to_bits());
-        if cmp != std::cmp::Ordering::Equal {
-            return cmp;
-        }
-    }
-    left.len().cmp(&right.len())
 }
 
 #[cfg(test)]
@@ -343,7 +328,7 @@ mod tests {
 
         assert_eq!(
             inside.to_string(),
-            "MPP[annotated](0.5,1.5) X2[coords 1,2]* 3"
+            "MPP[annotated](0.5,1.5) X2[coords 1,2]*3"
         );
         assert_eq!(
             format!("{inside:?}"),
@@ -352,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn ordering_uses_f64_bit_pattern_for_argument_slices() {
+    fn ordering_compares_argument_slices_numerically() {
         let low = CircuitTargetsInsideInstruction::new("X_ERROR", "", vec![0.1], 0, 1, vec![]);
         let high = CircuitTargetsInsideInstruction::new("X_ERROR", "", vec![0.2], 0, 1, vec![]);
 

@@ -1,5 +1,6 @@
+use crate::common::bit_packing::contiguous_slice;
 use std::fmt::{self, Display, Formatter};
-use std::ops::{Add, AddAssign, Mul, MulAssign, Neg};
+use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg};
 use std::str::FromStr;
 
 use ndarray::{Array1, ArrayView1};
@@ -15,7 +16,8 @@ use ndarray::{Array1, ArrayView1};
 ///   the XZ bit representation.
 /// - **Character symbols** (`'I'`, `'_'`, `'X'`, `'Y'`, `'Z'`) — the
 ///   human-readable characters used in Pauli string text notation. The
-///   underscore `'_'` is an alias for `'I'` (identity).
+///   underscore `'_'` is an alias for `'I'` (identity). Lowercase `x`, `y` and
+///   `z` also work.
 ///
 /// You rarely need to construct `PauliValue` directly. Thanks to the blanket
 /// `From<u8>` and `From<char>` implementations, you can pass a `u8` or `char`
@@ -35,15 +37,32 @@ use ndarray::{Array1, ArrayView1};
 ///
 /// assert_eq!(p.to_string(), "+XY_");
 /// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PauliValue {
     /// A numeric Pauli code using the XZ encoding: `0` = I (identity),
     /// `1` = X, `2` = Y, `3` = Z. Values outside `0..=3` will produce
     /// an error when passed to [`PauliString::set`].
     Code(u8),
     /// A character Pauli symbol. Accepted characters are `'I'`, `'_'`
-    /// (both meaning identity), `'X'`, `'Y'`, and `'Z'`. Any other
+    /// (both meaning identity), `'X'`, `'Y'` and `'Z'` (upper or lower case). Any other
     /// character will produce an error when passed to [`PauliString::set`].
     Symbol(char),
+}
+
+impl PauliValue {
+    /// Validates a Pauli and returns its numeric code (I=0, X=1, Y=2, Z=3).
+    pub fn code(self) -> crate::Result<u8> {
+        match self {
+            Self::Code(value @ 0..=3) => Ok(value),
+            Self::Symbol('_' | 'I') => Ok(0),
+            Self::Symbol('X' | 'x') => Ok(1),
+            Self::Symbol('Y' | 'y') => Ok(2),
+            Self::Symbol('Z' | 'z') => Ok(3),
+            _ => Err(crate::StimError::new(
+                "Need pauli in ['I', 'X', 'Y', 'Z', 0, 1, 2, 3, '_'].",
+            )),
+        }
+    }
 }
 
 /// The unit complex phase carried by a [`PauliString`].
@@ -84,6 +103,7 @@ pub enum PauliValue {
 /// assert!(!q.has_imaginary_phase());
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum PauliPhase {
     /// The phase `+1`. The Pauli string is Hermitian with positive sign.
     Positive,
@@ -96,6 +116,18 @@ pub enum PauliPhase {
 }
 
 impl PauliPhase {
+    fn from_real_sign(sign: i32) -> crate::Result<Self> {
+        match sign {
+            1 => Ok(Self::Positive),
+            -1 => Ok(Self::Negative),
+            _ => Err(crate::StimError::new("sign must be +1 or -1")),
+        }
+    }
+
+    fn is_negative(self) -> bool {
+        matches!(self, Self::Negative | Self::NegativeImaginary)
+    }
+
     /// Returns the phase as a complex number.
     ///
     /// Converts this `PauliPhase` variant into its corresponding unit complex
@@ -187,8 +219,8 @@ impl From<char> for PauliValue {
 /// `PauliStringConjugation` enumerates the three sources from which a
 /// Clifford conjugation can be performed:
 ///
-/// - **Circuit**: Apply every instruction in a [`crate::Circuit`] (the
-///   circuit must be entirely Clifford — no noise or measurements).
+/// - **Circuit**: Apply every instruction in a [`crate::Circuit`]. A measurement
+///   that anticommutes with the observable returns an error.
 /// - **Instruction**: Apply a single [`crate::CircuitInstruction`].
 /// - **Tableau**: Apply a [`crate::Tableau`] to specific target qubits.
 ///
@@ -216,9 +248,9 @@ impl From<char> for PauliValue {
 /// let result = p.after((&cz, &[0, 1][..])).unwrap();
 /// assert_eq!(result, "+ZXYZ".parse::<stim::PauliString>().unwrap());
 /// ```
+#[derive(Debug)]
 pub enum PauliStringConjugation<'a> {
-    /// Conjugate through an entire Clifford circuit. The circuit must not
-    /// contain noise channels or measurements.
+    /// Conjugate through a circuit whose operations leave the Pauli well defined.
     Circuit(&'a crate::Circuit),
     /// Conjugate through a single Clifford instruction (e.g., a gate
     /// applied to specific qubits).
@@ -293,6 +325,7 @@ impl<'a> From<(&'a crate::Tableau, &'a [usize])> for PauliStringConjugation<'a> 
 /// - `"+XYZ"` — a 3-qubit Pauli string with phase `+1`
 /// - `"-iX_Z"` — a 3-qubit Pauli string with phase `−i`
 /// - `"XXXX"` — phase defaults to `+1` when omitted
+/// - `"X1*Y1*Z3"` — a sparse product, equivalent to `"+i_Z_Z"`
 ///
 /// # Key operations
 ///
@@ -307,8 +340,8 @@ impl<'a> From<(&'a crate::Tableau, &'a [usize])> for PauliStringConjugation<'a> 
 ///   semantics.
 /// - **Algebra**: The `+` operator computes tensor products (concatenation
 ///   with sign multiplication). The unary `-` operator negates the phase.
-///   The `*` operator with a `u64` repeats the string (tensor power) with
-///   appropriate phase arithmetic.
+///   The `*` operator multiplies Paulis in order, scales by a [`PauliPhase`],
+///   or repeats the string (tensor power) when given a `u64`.
 /// - **Conjugation**: [`PauliString::after`] and [`PauliString::before`]
 ///   conjugate the Pauli string through Clifford operations (circuits,
 ///   instructions, or tableaux), which is the core operation of Pauli
@@ -349,14 +382,8 @@ pub struct PauliString {
 }
 
 impl PauliString {
-    fn from_phase_code_and_body(phase: u8, body: &str) -> Self {
-        let prefix = if phase & 2 != 0 { "-" } else { "+" };
-        let inner = stim_cxx::PauliString::from_text(&format!("{prefix}{body}"))
-            .expect("internal PauliString reconstruction should succeed");
-        Self {
-            inner,
-            imag: phase & 1 != 0,
-        }
+    pub(crate) fn from_real(inner: stim_cxx::PauliString) -> Self {
+        Self { inner, imag: false }
     }
 
     fn phase_code(&self) -> u8 {
@@ -387,13 +414,12 @@ impl PauliString {
         }
     }
 
-    pub(crate) fn from_real_sign_and_body(sign: i32, body: &str) -> Self {
-        Self::from_phase_code_and_body(if sign < 0 { 2 } else { 0 }, body)
-    }
-
-    pub(crate) fn dense_body_text(&self) -> String {
-        let text = self.inner.to_text();
-        text.strip_prefix(['+', '-']).unwrap_or(&text).to_string()
+    fn ordered_mask(bits: usize, num_qubits: usize, endian: crate::Endian) -> usize {
+        if endian.is_little() || num_qubits == 0 {
+            bits
+        } else {
+            bits.reverse_bits() >> (usize::BITS as usize - num_qubits)
+        }
     }
 
     /// Creates an identity Pauli string over `num_qubits` qubits.
@@ -407,48 +433,84 @@ impl PauliString {
     /// ```
     #[must_use]
     pub fn new(num_qubits: usize) -> Self {
-        Self {
-            inner: stim_cxx::PauliString::new(num_qubits),
-            imag: false,
-        }
+        Self::try_new(num_qubits).expect("invalid Pauli string dimensions")
     }
 
-    /// Parses a Pauli string from text.
-    ///
-    /// # Examples
+    /// Builds an identity Pauli string with checked dimensions.
+    pub fn try_new(num_qubits: usize) -> crate::Result<Self> {
+        Ok(Self::from_real(stim_cxx::PauliString::try_new(num_qubits)?))
+    }
+
+    /// Builds a dense string from Pauli codes or characters in qubit order.
     ///
     /// ```
-    /// let p: stim::PauliString = "-iXYZ".parse().unwrap();
-    /// assert_eq!(p.phase(), stim::PauliPhase::NegativeImaginary);
-    /// assert_eq!(p.to_string(), "-iXYZ");
+    /// let p = stim::PauliString::from_paulis([0u8, 1, 2, 3]).unwrap();
+    /// assert_eq!(p.to_string(), "+_XYZ");
     /// ```
-    fn parse_text(text: &str) -> crate::Result<Self> {
-        let text = text.trim();
-        let (phase, body) = if let Some(rest) = text.strip_prefix("-i") {
-            (3, rest)
-        } else if let Some(rest) = text.strip_prefix("+i") {
-            (1, rest)
-        } else if let Some(rest) = text.strip_prefix('i') {
-            (1, rest)
-        } else if let Some(rest) = text.strip_prefix('-') {
-            (2, rest)
-        } else if let Some(rest) = text.strip_prefix('+') {
-            (0, rest)
-        } else {
-            (0, text)
-        };
-        let body = if body.is_empty() { "" } else { body };
-        let inner = if body.is_empty() {
-            stim_cxx::PauliString::new(0)
-        } else {
-            let prefix = if phase & 2 != 0 { "-" } else { "+" };
-            stim_cxx::PauliString::from_text(&format!("{prefix}{body}"))
-                .map_err(crate::StimError::from)?
-        };
-        Ok(Self {
-            inner,
-            imag: phase & 1 != 0,
-        })
+    pub fn from_paulis<P: Into<PauliValue>>(
+        paulis: impl IntoIterator<Item = P>,
+    ) -> crate::Result<Self> {
+        Self::from_indexed_paulis(paulis.into_iter().enumerate())
+    }
+
+    /// Builds a string from (qubit, Pauli) pairs, including an owned map.
+    /// Unspecified qubits are identities. Conflicting non-identity entries fail.
+    ///
+    /// ```
+    /// let p = stim::PauliString::from_indexed_paulis([(4, 'Z'), (1, 'X')]).unwrap();
+    /// assert_eq!(p.to_string(), "+_X__Z");
+    /// ```
+    pub fn from_indexed_paulis<P: Into<PauliValue>>(
+        entries: impl IntoIterator<Item = (usize, P)>,
+    ) -> crate::Result<Self> {
+        let mut xs = Vec::<u8>::new();
+        let mut zs = Vec::<u8>::new();
+        let mut num_qubits = 0;
+        for (index, pauli) in entries {
+            let code = pauli.into().code()?;
+            if index >= isize::MAX as usize {
+                return Err(crate::StimError::new("Pauli index out of range"));
+            }
+            num_qubits = num_qubits.max(index + 1);
+            let byte = index / 8;
+            let mask = 1 << (index % 8);
+            if byte >= xs.len() {
+                for bits in [&mut xs, &mut zs] {
+                    bits.try_reserve(byte + 1 - bits.len())
+                        .map_err(|_| crate::StimError::new("too many qubits"))?;
+                    bits.resize(byte + 1, 0);
+                }
+            }
+            if code == 0 {
+                continue;
+            }
+            let x = if matches!(code, 1 | 2) { mask } else { 0 };
+            let z = if matches!(code, 2 | 3) { mask } else { 0 };
+            let old = (xs[byte] & mask, zs[byte] & mask);
+            if old != (0, 0) && old != (x, z) {
+                return Err(crate::StimError::new(format!(
+                    "conflicting Paulis at qubit {index}"
+                )));
+            }
+            xs[byte] |= x;
+            zs[byte] |= z;
+        }
+        Self::from_packed(&xs, &zs, num_qubits, PauliPhase::Positive)
+    }
+
+    /// Builds a string from (Pauli, qubit indices) groups.
+    ///
+    /// ```
+    /// let p = stim::PauliString::from_pauli_groups([('X', [0, 3]), ('Z', [1, 4])]).unwrap();
+    /// assert_eq!(p.to_string(), "+XZ_XZ");
+    /// ```
+    pub fn from_pauli_groups<P: Into<PauliValue>, I: IntoIterator<Item = usize>>(
+        groups: impl IntoIterator<Item = (P, I)>,
+    ) -> crate::Result<Self> {
+        Self::from_indexed_paulis(groups.into_iter().flat_map(|(pauli, indices)| {
+            let pauli = pauli.into();
+            indices.into_iter().map(move |index| (index, pauli))
+        }))
     }
 
     /// Returns a random Pauli string of the requested length.
@@ -461,10 +523,33 @@ impl PauliString {
     /// ```
     #[must_use]
     pub fn random(num_qubits: usize) -> Self {
-        Self {
-            inner: stim_cxx::PauliString::random(num_qubits),
-            imag: false,
+        Self::try_random(num_qubits).expect("cannot sample a random Pauli string")
+    }
+
+    /// Samples a real Pauli string, reporting invalid dimensions or a seed error.
+    pub fn try_random(num_qubits: usize) -> crate::Result<Self> {
+        Ok(Self::from_real(stim_cxx::PauliString::try_random(
+            num_qubits,
+        )?))
+    }
+
+    /// Samples uniformly from the Paulis, allowing all four phases when enabled.
+    #[must_use]
+    pub fn random_with_imaginary(num_qubits: usize, allow_imaginary: bool) -> Self {
+        Self::try_random_with_imaginary(num_qubits, allow_imaginary)
+            .expect("cannot sample a random Pauli string")
+    }
+
+    /// Samples with optional imaginary phases and checked dimensions.
+    pub fn try_random_with_imaginary(
+        num_qubits: usize,
+        allow_imaginary: bool,
+    ) -> crate::Result<Self> {
+        if !allow_imaginary {
+            return Self::try_random(num_qubits);
         }
+        let (inner, imag) = stim_cxx::PauliString::try_random_with_phase(num_qubits)?;
+        Ok(Self { inner, imag })
     }
 
     /// Iterates over all Pauli strings matching the requested filters.
@@ -483,14 +568,32 @@ impl PauliString {
         max_weight: usize,
         allowed_paulis: &str,
     ) -> crate::PauliStringIterator {
-        let allow_x = allowed_paulis.contains(['x', 'X']);
-        let allow_y = allowed_paulis.contains(['y', 'Y']);
-        let allow_z = allowed_paulis.contains(['z', 'Z']);
-        crate::PauliStringIterator {
-            inner: stim_cxx::PauliString::iter_all(
-                num_qubits, min_weight, max_weight, allow_x, allow_y, allow_z,
-            ),
+        Self::try_iter_all(num_qubits, min_weight, max_weight, allowed_paulis)
+            .expect("invalid Pauli iterator arguments")
+    }
+
+    /// Iterates over the requested weights. Only uppercase X, Y and Z are allowed.
+    pub fn try_iter_all(
+        num_qubits: usize,
+        min_weight: usize,
+        max_weight: usize,
+        allowed_paulis: &str,
+    ) -> crate::Result<crate::PauliStringIterator> {
+        if !allowed_paulis.bytes().all(|p| matches!(p, b'X'..=b'Z')) {
+            return Err(crate::StimError::new(
+                "allowed_paulis may only contain X, Y, and Z",
+            ));
         }
+        Ok(crate::PauliStringIterator {
+            inner: stim_cxx::PauliString::try_iter_all(
+                num_qubits,
+                min_weight,
+                max_weight,
+                allowed_paulis.contains('X'),
+                allowed_paulis.contains('Y'),
+                allowed_paulis.contains('Z'),
+            )?,
+        })
     }
 
     /// Returns the number of qubits described by the Pauli string.
@@ -523,6 +626,13 @@ impl PauliString {
         self.inner.weight()
     }
 
+    /// Borrows the packed X and Z bits without allocating. Qubit zero
+    /// is the low bit of byte zero. Use [`Self::phase`] for the global phase.
+    #[must_use]
+    pub fn as_packed_bits(&self) -> (&[u8], &[u8]) {
+        self.inner.packed_bits()
+    }
+
     /// Exports the Pauli string as unpacked X/Z indicator vectors.
     ///
     /// # Examples
@@ -535,16 +645,12 @@ impl PauliString {
     /// ```
     #[must_use]
     pub fn to_ndarray(&self) -> (Array1<bool>, Array1<bool>) {
-        let mut xs = Vec::with_capacity(self.len());
-        let mut zs = Vec::with_capacity(self.len());
-        for k in 0..self.len() {
-            let p = self
-                .get(k as isize)
-                .expect("in-bounds PauliString indexing should succeed");
-            xs.push(matches!(p, 1 | 2));
-            zs.push(matches!(p, 2 | 3));
-        }
-        (Array1::from_vec(xs), Array1::from_vec(zs))
+        let (xs, zs) = self.as_packed_bits();
+        let len = self.len();
+        (
+            crate::unpack_bits(xs, len).into(),
+            crate::unpack_bits(zs, len).into(),
+        )
     }
 
     /// Exports the Pauli string as bit-packed X/Z indicator vectors.
@@ -559,21 +665,8 @@ impl PauliString {
     /// ```
     #[must_use]
     pub fn to_ndarray_bit_packed(&self) -> (Array1<u8>, Array1<u8>) {
-        let n = self.len();
-        let mut xs = vec![0u8; n.div_ceil(8)];
-        let mut zs = vec![0u8; n.div_ceil(8)];
-        for k in 0..n {
-            let p = self
-                .get(k as isize)
-                .expect("in-bounds PauliString indexing should succeed");
-            if matches!(p, 1 | 2) {
-                xs[k / 8] |= 1 << (k % 8);
-            }
-            if matches!(p, 2 | 3) {
-                zs[k / 8] |= 1 << (k % 8);
-            }
-        }
-        (Array1::from_vec(xs), Array1::from_vec(zs))
+        let (xs, zs) = self.as_packed_bits();
+        (Array1::from(xs.to_vec()), Array1::from(zs.to_vec()))
     }
 
     /// Builds a Pauli string from unpacked X/Z indicator vectors.
@@ -594,23 +687,20 @@ impl PauliString {
         zs: ArrayView1<'_, bool>,
         sign: i32,
     ) -> crate::Result<Self> {
+        Self::from_ndarray_with_phase(xs, zs, PauliPhase::from_real_sign(sign)?)
+    }
+
+    /// Builds a Pauli string with any unit phase from X/Z indicator vectors.
+    pub fn from_ndarray_with_phase(
+        xs: ArrayView1<'_, bool>,
+        zs: ArrayView1<'_, bool>,
+        phase: PauliPhase,
+    ) -> crate::Result<Self> {
         if xs.len() != zs.len() {
             return Err(crate::StimError::new("Inconsistent xs/zs lengths"));
         }
-        if sign != 1 && sign != -1 {
-            return Err(crate::StimError::new("sign must be +1 or -1"));
-        }
-        let body: String = xs
-            .iter()
-            .zip(zs.iter())
-            .map(|(x, z)| match (*x, *z) {
-                (false, false) => '_',
-                (true, false) => 'X',
-                (true, true) => 'Y',
-                (false, true) => 'Z',
-            })
-            .collect();
-        Ok(Self::from_real_sign_and_body(sign, &body))
+        let pack = |bits: ArrayView1<'_, bool>| crate::pack_bits(&contiguous_slice(bits));
+        Self::from_packed(&pack(xs), &pack(zs), xs.len(), phase)
     }
 
     /// Builds a Pauli string from bit-packed X/Z indicator vectors.
@@ -633,28 +723,40 @@ impl PauliString {
         num_qubits: usize,
         sign: i32,
     ) -> crate::Result<Self> {
-        let expected = num_qubits.div_ceil(8);
-        if xs.len() != expected || zs.len() != expected {
-            return Err(crate::StimError::new(format!(
-                "bit-packed arrays must each have length {} for {} qubits",
-                expected, num_qubits
-            )));
-        }
-        if sign != 1 && sign != -1 {
-            return Err(crate::StimError::new("sign must be +1 or -1"));
-        }
-        let mut body = String::with_capacity(num_qubits);
-        for k in 0..num_qubits {
-            let x = ((xs[k / 8] >> (k % 8)) & 1) != 0;
-            let z = ((zs[k / 8] >> (k % 8)) & 1) != 0;
-            body.push(match (x, z) {
-                (false, false) => '_',
-                (true, false) => 'X',
-                (true, true) => 'Y',
-                (false, true) => 'Z',
-            });
-        }
-        Ok(Self::from_real_sign_and_body(sign, &body))
+        Self::from_ndarray_bit_packed_with_phase(
+            xs,
+            zs,
+            num_qubits,
+            PauliPhase::from_real_sign(sign)?,
+        )
+    }
+
+    /// Builds a Pauli string with any unit phase from little-endian packed X/Z bits.
+    /// Each array must have exactly `num_qubits.div_ceil(8)` bytes. High padding bits are ignored.
+    pub fn from_ndarray_bit_packed_with_phase(
+        xs: ArrayView1<'_, u8>,
+        zs: ArrayView1<'_, u8>,
+        num_qubits: usize,
+        phase: PauliPhase,
+    ) -> crate::Result<Self> {
+        Self::from_packed(
+            &contiguous_slice(xs),
+            &contiguous_slice(zs),
+            num_qubits,
+            phase,
+        )
+    }
+
+    fn from_packed(
+        xs: &[u8],
+        zs: &[u8],
+        num_qubits: usize,
+        phase: PauliPhase,
+    ) -> crate::Result<Self> {
+        Ok(Self {
+            inner: stim_cxx::PauliString::from_packed(xs, zs, num_qubits, phase.is_negative())?,
+            imag: phase.is_imaginary(),
+        })
     }
 
     /// Converts the Pauli string into a unitary matrix.
@@ -675,28 +777,20 @@ impl PauliString {
         endian: crate::Endian,
     ) -> crate::Result<Vec<Vec<crate::Complex32>>> {
         let q = self.len();
-        if q >= usize::BITS as usize {
+        // The matrix has 4^q complex entries. Reject unrepresentable sizes before allocating.
+        if q >= usize::BITS as usize / 2
+            || (1usize << (2 * q)) > isize::MAX as usize / size_of::<crate::Complex32>()
+        {
             return Err(crate::StimError::new("Too many qubits."));
         }
-
-        let mut x_mask = 0usize;
-        let mut z_mask = 0usize;
-        for k in 0..q {
-            let p = self
-                .get(k as isize)
-                .expect("in-bounds PauliString indexing should succeed");
-            let bit = match endian {
-                crate::Endian::Little => 1usize << k,
-                crate::Endian::Big => 1usize << (q - k - 1),
-            };
-            if matches!(p, 1 | 2) {
-                x_mask |= bit;
-            }
-            if matches!(p, 2 | 3) {
-                z_mask |= bit;
-            }
-        }
-
+        let read_mask = |bytes: &[u8]| {
+            let mut mask = [0; size_of::<usize>()];
+            mask[..bytes.len()].copy_from_slice(bytes);
+            Self::ordered_mask(usize::from_le_bytes(mask), q, endian)
+        };
+        let (xs, zs) = self.as_packed_bits();
+        let x_mask = read_mask(xs);
+        let z_mask = read_mask(zs);
         let n = 1usize << q;
         let mut result = vec![vec![crate::Complex32::new(0.0, 0.0); n]; n];
         let mut start_phase = (x_mask & z_mask).count_ones() as u8;
@@ -704,12 +798,7 @@ impl PauliString {
         for (row_index, row) in result.iter_mut().enumerate() {
             let col = row_index ^ x_mask;
             let phase = start_phase.wrapping_add(((col & z_mask).count_ones() as u8) * 2);
-            row[col] = match phase & 3 {
-                0 => crate::Complex32::new(1.0, 0.0),
-                1 => crate::Complex32::new(0.0, 1.0),
-                2 => crate::Complex32::new(-1.0, 0.0),
-                _ => crate::Complex32::new(0.0, -1.0),
-            };
+            row[col] = Self::phase_from_code(phase).as_complex32();
         }
         Ok(result)
     }
@@ -746,29 +835,15 @@ impl PauliString {
     pub fn set(&mut self, index: isize, new_pauli: impl Into<PauliValue>) -> crate::Result<()> {
         let normalized = crate::normalize_index(index, self.len())
             .ok_or_else(|| crate::StimError::new(format!("index {index} out of range")))?;
-        let code = match new_pauli.into() {
-            PauliValue::Code(value @ 0..=3) => value,
-            PauliValue::Code(_) => {
-                return Err(crate::StimError::new(
-                    "Expected new_pauli in [0, 1, 2, 3, '_', 'I', 'X', 'Y', 'Z']",
-                ));
-            }
-            PauliValue::Symbol('_') | PauliValue::Symbol('I') => 0,
-            PauliValue::Symbol('X') => 1,
-            PauliValue::Symbol('Y') => 2,
-            PauliValue::Symbol('Z') => 3,
-            PauliValue::Symbol(_) => {
-                return Err(crate::StimError::new(
-                    "Expected new_pauli in [0, 1, 2, 3, '_', 'I', 'X', 'Y', 'Z']",
-                ));
-            }
-        };
+        let code = new_pauli.into().code().map_err(|_| {
+            crate::StimError::new("Expected new_pauli in [0, 1, 2, 3, '_', 'I', 'X', 'Y', 'Z']")
+        })?;
         self.inner
             .set_item(normalized as i64, code)
             .map_err(crate::StimError::from)
     }
 
-    /// Returns a sliced Pauli string.
+    /// Returns a sliced Pauli string with positive phase.
     ///
     /// # Examples
     ///
@@ -786,14 +861,12 @@ impl PauliString {
         if step == 0 {
             return Err(crate::StimError::new("slice step cannot be zero"));
         }
-        let indices = crate::compute_slice_indices(self.len() as isize, start, stop, step);
-        let slice_length = i64::try_from(indices.len())
-            .map_err(|_| crate::StimError::new("slice result length overflow"))?;
-        let start = indices.first().copied().unwrap_or(0) as i64;
-        Ok(Self {
-            inner: self.inner.get_slice(start, step as i64, slice_length),
-            imag: self.imag,
-        })
+        let (start, count) = crate::slice_bounds(self.len() as isize, start, stop, step);
+        Ok(Self::from_real(self.inner.get_slice(
+            start as i64,
+            step as i64,
+            count as i64,
+        )))
     }
 
     /// Returns whether two Pauli strings commute.
@@ -858,6 +931,12 @@ impl PauliString {
         Self::phase_from_code(self.phase_code())
     }
 
+    /// Replaces the global phase without changing any qubit.
+    pub fn set_phase(&mut self, phase: PauliPhase) {
+        self.inner.set_sign(phase.is_negative());
+        self.imag = phase.is_imaginary();
+    }
+
     /// Returns the phase as a complex number.
     #[must_use]
     pub fn complex_phase(&self) -> crate::Complex32 {
@@ -867,7 +946,7 @@ impl PauliString {
     /// Returns whether the phase is imaginary (`±i`).
     #[must_use]
     pub fn has_imaginary_phase(&self) -> bool {
-        self.phase().is_imaginary()
+        self.imag
     }
 
     /// Returns a copy of the Pauli string.
@@ -893,162 +972,86 @@ impl PauliString {
         endian: crate::Endian,
         unsigned: bool,
     ) -> crate::Result<Self> {
-        let little_endian = endian.is_little();
         let n = matrix.len();
-        if n == 0 {
-            return Ok(Self::new(0));
-        }
         if matrix.iter().any(|row| row.len() != n) {
             return Err(crate::StimError::new("matrix must be square"));
         }
         if !n.is_power_of_two() {
             return Err(crate::StimError::new(
-                "The given unitary matrix isn't a Pauli string matrix.",
-            ));
-        }
-        let mut unphase: Option<crate::Complex32> = None;
-        let mut row_index_phase = |row: &[crate::Complex32]| -> crate::Result<(u64, u8, u64)> {
-            let mut num_cells = 0u64;
-            let mut non_zero_index = None;
-            let mut phase = 0u8;
-            for cell in row {
-                let mut c = *cell;
-                if c.re.abs().max(c.im.abs()) < 1e-2 {
-                    num_cells += 1;
-                    continue;
-                }
-                if unphase.is_none() {
-                    unphase = Some(if unsigned {
-                        crate::Complex32::new(c.re, -c.im)
-                    } else {
-                        crate::Complex32::new(1.0, 0.0)
-                    });
-                }
-                let u = unphase.expect("just set or already present");
-                c = crate::Complex32::new(c.re * u.re - c.im * u.im, c.re * u.im + c.im * u.re);
-
-                phase = if (c.re - 1.0).abs() < 1e-2 && c.im.abs() < 1e-2 {
-                    0
-                } else if c.re.abs() < 1e-2 && (c.im - 1.0).abs() < 1e-2 {
-                    1
-                } else if (c.re + 1.0).abs() < 1e-2 && c.im.abs() < 1e-2 {
-                    2
-                } else if c.re.abs() < 1e-2 && (c.im + 1.0).abs() < 1e-2 {
-                    3
-                } else {
-                    let mut msg = String::from(
-                        "The given unitary matrix isn't a Pauli string matrix. It has values besides 0, 1, -1, 1j, and -1j",
-                    );
-                    if unsigned {
-                        msg.push_str(" (up to global phase)");
-                    }
-                    msg.push('.');
-                    return Err(crate::StimError::new(msg));
-                };
-                if non_zero_index.is_some() {
-                    return Err(crate::StimError::new(
-                        "The given unitary matrix isn't a Pauli string matrix. It has two non-zero entries in the same row.",
-                    ));
-                }
-                non_zero_index = Some(num_cells);
-                num_cells += 1;
-            }
-            let idx = non_zero_index.ok_or_else(|| {
-                crate::StimError::new(
-                    "The given unitary matrix isn't a Pauli string matrix. It has a row with no non-zero entries.",
-                )
-            })?;
-            Ok((idx, phase, num_cells))
-        };
-
-        let mut x = 0u64;
-        let mut width = 0u64;
-        let mut phases = Vec::new();
-        for row in matrix {
-            let (non_zero_index, phase, num_cells) = row_index_phase(row)?;
-            let index = non_zero_index ^ phases.len() as u64;
-            phases.push(phase);
-            if phases.len() == 1 {
-                x = index;
-                width = num_cells;
-            } else {
-                if x != index {
-                    return Err(crate::StimError::new(
-                        "The given unitary matrix isn't a Pauli string matrix. Rows disagree about which qubits are flipped.",
-                    ));
-                }
-                if width != num_cells {
-                    return Err(crate::StimError::new(
-                        "The given unitary matrix isn't a Pauli string matrix. Rows have different lengths.",
-                    ));
-                }
-            }
-        }
-
-        if phases.len() as u64 != width {
-            return Err(crate::StimError::new(
-                "The given unitary matrix isn't a Pauli string matrix. It isn't square.",
-            ));
-        }
-        if width == 0 || (width & (width - 1)) != 0 {
-            return Err(crate::StimError::new(
                 "The given unitary matrix isn't a Pauli string matrix. Its height isn't a power of 2.",
             ));
         }
-
-        let mut z = 0u64;
-        let mut q = 0usize;
-        let mut p = width >> 1;
-        while p > 0 {
-            z <<= 1;
-            z |= u64::from((phases[p as usize].wrapping_sub(phases[0]) & 2) != 0);
-            q += 1;
-            p >>= 1;
-        }
-        for k in 0..width as usize {
-            let mut expected_phase = phases[0];
-            if (((k as u64) & z).count_ones() & 1) != 0 {
-                expected_phase = expected_phase.wrapping_add(2);
+        let invalid = |reason: &str| {
+            crate::StimError::new(format!(
+                "The given unitary matrix isn't a Pauli string matrix. {reason}"
+            ))
+        };
+        let mut unphase = None;
+        let mut x = 0;
+        let mut z = 0;
+        let mut first_phase = 0;
+        for (row_index, row) in matrix.iter().enumerate() {
+            let mut nonzero = None;
+            for (column, &cell) in row.iter().enumerate() {
+                if !cell.is_finite() {
+                    return Err(invalid("It has non-finite entries."));
+                }
+                if cell.norm_sqr() < 1e-4 {
+                    continue;
+                }
+                if nonzero.is_some() {
+                    return Err(invalid("It has two non-zero entries in the same row."));
+                }
+                let value = if unsigned {
+                    cell * *unphase.get_or_insert_with(|| cell.conj())
+                } else {
+                    cell
+                };
+                let phase = (0..4)
+                    .find(|&code| {
+                        (value - Self::phase_from_code(code).as_complex32()).norm_sqr() < 1e-4
+                    })
+                    .ok_or_else(|| {
+                        invalid(if unsigned {
+                            "It has values besides 0, 1, -1, 1j, and -1j (up to global phase)."
+                        } else {
+                            "It has values besides 0, 1, -1, 1j, and -1j."
+                        })
+                    })?;
+                nonzero = Some((column, phase));
             }
-            if (expected_phase & 3) != phases[k] {
-                return Err(crate::StimError::new(
-                    "The given unitary matrix isn't a Pauli string matrix. It doesn't have consistent phase flips.",
-                ));
+            let (column, phase) =
+                nonzero.ok_or_else(|| invalid("It has a row with no non-zero entries."))?;
+            if row_index == 0 {
+                x = column;
+                first_phase = phase;
+            }
+            if row_index ^ column != x {
+                return Err(invalid("Rows disagree about which qubits are flipped."));
+            }
+            // A single-bit row identifies that qubit's Z flag before any later row uses it.
+            if row_index.is_power_of_two() && phase != first_phase {
+                z |= row_index;
+            }
+            let sign_flip = (row_index & z).count_ones() as u8 & 1;
+            if phase != first_phase ^ (sign_flip << 1) {
+                return Err(invalid("It doesn't have consistent phase flips."));
             }
         }
 
         let phase = if unsigned {
-            0
+            PauliPhase::Positive
         } else {
-            phases[0].wrapping_add((x & z).count_ones() as u8) & 3
+            Self::phase_from_code(first_phase + (x & z).count_ones() as u8)
         };
-
-        let mut body = String::with_capacity(q);
-        if little_endian {
-            for k in 0..q {
-                let xb = (x >> k) & 1;
-                let zb = (z >> k) & 1;
-                body.push(match (xb != 0, zb != 0) {
-                    (false, false) => '_',
-                    (true, false) => 'X',
-                    (true, true) => 'Y',
-                    (false, true) => 'Z',
-                });
-            }
-        } else {
-            for k in (0..q).rev() {
-                let xb = (x >> k) & 1;
-                let zb = (z >> k) & 1;
-                body.push(match (xb != 0, zb != 0) {
-                    (false, false) => '_',
-                    (true, false) => 'X',
-                    (true, true) => 'Y',
-                    (false, true) => 'Z',
-                });
-            }
-        }
-
-        Ok(Self::from_phase_code_and_body(phase, &body))
+        let q = n.trailing_zeros() as usize;
+        let bytes = q.div_ceil(8);
+        Self::from_packed(
+            &Self::ordered_mask(x, q, endian).to_le_bytes()[..bytes],
+            &Self::ordered_mask(z, q, endian).to_le_bytes()[..bytes],
+            q,
+            phase,
+        )
     }
 
     /// Divides the Pauli string by a unit complex phase.
@@ -1063,16 +1066,13 @@ impl PauliString {
     /// );
     /// ```
     pub fn div_complex_unit(&self, divisor: crate::Complex32) -> crate::Result<Self> {
-        let divisor_phase = Self::unit_phase_code(divisor)?;
-        Ok(Self::from_phase_code_and_body(
-            self.phase_code().wrapping_sub(divisor_phase) & 3,
-            &self.dense_body_text(),
-        ))
+        let divisor = Self::phase_from_code(Self::unit_phase_code(divisor)?);
+        Ok(self.clone() / divisor)
     }
 
     /// Divides the Pauli string by a unit complex phase in place.
     pub fn div_assign_complex_unit(&mut self, divisor: crate::Complex32) -> crate::Result<()> {
-        *self = self.div_complex_unit(divisor)?;
+        *self /= Self::phase_from_code(Self::unit_phase_code(divisor)?);
         Ok(())
     }
 
@@ -1087,9 +1087,15 @@ impl PauliString {
     /// ```
     #[must_use]
     pub fn to_tableau(&self) -> crate::Tableau {
-        crate::Tableau {
-            inner: self.inner.to_tableau(),
-        }
+        self.try_to_tableau()
+            .expect("failed to convert Pauli string to tableau")
+    }
+
+    /// Converts this Pauli string to a tableau with checked dimensions.
+    pub fn try_to_tableau(&self) -> crate::Result<crate::Tableau> {
+        Ok(crate::Tableau {
+            inner: self.inner.try_to_tableau()?,
+        })
     }
 
     /// Conjugates the Pauli string by a tableau applied on the given targets.
@@ -1137,16 +1143,18 @@ impl PauliString {
 
     /// Conjugates the Pauli string by a circuit.
     pub fn after_circuit(&self, operation: &crate::Circuit) -> crate::Result<Self> {
-        let tableau = operation.to_tableau(false, false, false)?;
-        let targets: Vec<usize> = (0..tableau.num_qubits()).collect();
-        self.after_tableau(&tableau, &targets)
+        Ok(Self {
+            inner: self.inner.conjugate_circuit(&operation.inner, false)?,
+            imag: self.imag,
+        })
     }
 
     /// Conjugates the Pauli string by a circuit in reverse.
     pub fn before_circuit(&self, operation: &crate::Circuit) -> crate::Result<Self> {
-        let tableau = operation.to_tableau(false, false, false)?;
-        let targets: Vec<usize> = (0..tableau.num_qubits()).collect();
-        self.before_tableau(&tableau, &targets)
+        Ok(Self {
+            inner: self.inner.conjugate_circuit(&operation.inner, true)?,
+            imag: self.imag,
+        })
     }
 
     /// Conjugates the Pauli string by a circuit instruction.
@@ -1207,12 +1215,13 @@ impl PauliString {
 
 impl Display for PauliString {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let sign = if self.sign() < 0 { "-" } else { "+" };
-        f.write_str(sign)?;
+        let text = self.inner.to_text();
         if self.imag {
-            f.write_str("i")?;
+            let (sign, body) = text.split_at(1);
+            write!(f, "{sign}i{body}")
+        } else {
+            f.write_str(&text)
         }
-        f.write_str(&self.dense_body_text())
     }
 }
 
@@ -1226,48 +1235,109 @@ impl FromStr for PauliString {
     type Err = crate::StimError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse_text(s)
+        let (inner, imag) = stim_cxx::PauliString::from_flex_text(s.trim())?;
+        Ok(Self { inner, imag })
     }
 }
 
 impl Add for PauliString {
     type Output = Self;
 
-    fn add(self, rhs: Self) -> Self::Output {
-        let phase = (self.phase_code() + rhs.phase_code()) & 3;
-        let body = format!("{}{}", self.dense_body_text(), rhs.dense_body_text());
-        PauliString::from_phase_code_and_body(phase, &body)
+    fn add(mut self, rhs: Self) -> Self::Output {
+        self += rhs;
+        self
     }
 }
 
 impl AddAssign for PauliString {
     fn add_assign(&mut self, rhs: Self) {
-        *self = self.clone() + rhs;
+        self.imag = self
+            .inner
+            .product_assign(self.imag, &rhs.inner, rhs.imag, true);
     }
 }
 
 impl Neg for PauliString {
     type Output = Self;
 
-    fn neg(self) -> Self::Output {
-        PauliString::from_phase_code_and_body((self.phase_code() + 2) & 3, &self.dense_body_text())
+    fn neg(mut self) -> Self::Output {
+        self.inner.set_sign(self.sign() > 0);
+        self
+    }
+}
+
+impl Mul for PauliString {
+    type Output = Self;
+
+    fn mul(mut self, rhs: Self) -> Self::Output {
+        self *= rhs;
+        self
+    }
+}
+
+impl MulAssign for PauliString {
+    fn mul_assign(&mut self, rhs: Self) {
+        self.imag = self
+            .inner
+            .product_assign(self.imag, &rhs.inner, rhs.imag, false);
+    }
+}
+
+impl Mul<PauliPhase> for PauliString {
+    type Output = Self;
+
+    fn mul(mut self, rhs: PauliPhase) -> Self {
+        self *= rhs;
+        self
+    }
+}
+
+impl MulAssign<PauliPhase> for PauliString {
+    fn mul_assign(&mut self, rhs: PauliPhase) {
+        self.set_phase(Self::phase_from_code(
+            self.phase_code().wrapping_add(rhs as u8),
+        ));
+    }
+}
+
+impl Mul<PauliString> for PauliPhase {
+    type Output = PauliString;
+
+    fn mul(self, rhs: PauliString) -> PauliString {
+        rhs * self
+    }
+}
+
+impl Div<PauliPhase> for PauliString {
+    type Output = Self;
+
+    fn div(mut self, rhs: PauliPhase) -> Self {
+        self /= rhs;
+        self
+    }
+}
+
+impl DivAssign<PauliPhase> for PauliString {
+    fn div_assign(&mut self, rhs: PauliPhase) {
+        self.set_phase(Self::phase_from_code(
+            self.phase_code().wrapping_sub(rhs as u8),
+        ));
     }
 }
 
 impl Mul<u64> for PauliString {
     type Output = Self;
 
-    fn mul(self, rhs: u64) -> Self::Output {
-        let phase = ((self.phase_code() as u64 * rhs) & 3) as u8;
-        let power = usize::try_from(rhs).expect("tensor power too large for this platform");
-        let body = self.dense_body_text().repeat(power);
-        PauliString::from_phase_code_and_body(phase, &body)
+    fn mul(mut self, rhs: u64) -> Self::Output {
+        self *= rhs;
+        self
     }
 }
 
 impl MulAssign<u64> for PauliString {
     fn mul_assign(&mut self, rhs: u64) {
-        *self = self.clone() * rhs;
+        let power = usize::try_from(rhs).expect("tensor power too large for this platform");
+        self.imag = self.inner.repeat_assign(self.imag, power);
     }
 }
 
@@ -1285,6 +1355,172 @@ mod tests {
     use std::str::FromStr;
 
     use crate::{Circuit, CircuitInstruction, Complex32, Tableau};
+
+    #[test]
+    fn sparse_products_and_empty_phases_match_stim() {
+        for (text, expected) in [
+            ("-", "-"),
+            ("-i", "-i"),
+            ("i", "+i"),
+            ("X1*Y1*Z3", "+i_Z_Z"),
+            ("-iX2*Y2", "+__Z"),
+            ("x1*z1", "-i_Y"),
+            ("I6", "+_______"),
+        ] {
+            let p: PauliString = text.parse().unwrap();
+            assert_eq!(p.to_string(), expected);
+            assert_eq!(
+                p.slice(None, None, 1).unwrap().phase(),
+                PauliPhase::Positive
+            );
+        }
+        for invalid in ["X*", "Z0*X", "Q6", "Y16777216", "X18446744073709551614"] {
+            assert!(invalid.parse::<PauliString>().is_err());
+        }
+    }
+
+    #[test]
+    fn ordered_pauli_products_and_tensor_powers_keep_all_four_phases() {
+        for (left, right, expected) in [
+            ("X", "Y", "+iZ"),
+            ("Y", "X", "-iZ"),
+            ("-iX", "-Y_", "-Z_"),
+            ("XX", "Y", "+iZX"),
+            ("X", "ZZZ", "-iYZZ"),
+            ("i", "i", "-"),
+            ("-iY", "-iY", "-_"),
+        ] {
+            let mut a: PauliString = left.parse().unwrap();
+            let b: PauliString = right.parse().unwrap();
+            assert_eq!((a.clone() * b.clone()).to_string(), expected);
+            a *= b;
+            assert_eq!(a.to_string(), expected);
+        }
+        let mut p: PauliString = "-iX".parse().unwrap();
+        assert_eq!((p.clone() + p.clone()).to_string(), "-XX");
+        for (power, expected) in [(0u64, "+"), (2, "-XX"), (3, "+iXXX")] {
+            assert_eq!((p.clone() * power).to_string(), expected);
+        }
+        assert_eq!(
+            (PauliPhase::PositiveImaginary * p.clone()).to_string(),
+            "+X"
+        );
+        for phase in [
+            PauliPhase::Positive,
+            PauliPhase::PositiveImaginary,
+            PauliPhase::Negative,
+            PauliPhase::NegativeImaginary,
+        ] {
+            let original = p.clone();
+            p *= phase;
+            assert_eq!(
+                p.complex_phase(),
+                original.complex_phase() * phase.as_complex32()
+            );
+            p /= phase;
+            assert_eq!(p, original);
+            p.set_phase(phase);
+            assert_eq!(p.phase(), phase);
+        }
+        assert!(
+            p.div_assign_complex_unit(Complex32::new(f32::NAN, 0.0))
+                .is_err()
+        );
+        assert_eq!(p.to_string(), "-iX");
+    }
+
+    #[test]
+    fn dense_and_sparse_constructors_validate_conflicts_and_indices() {
+        let expected = PauliString::from_paulis([1u8, 0, 2, 3, 0]).unwrap();
+        assert_eq!(expected.to_string(), "+X_YZ_");
+        let indexed = std::collections::BTreeMap::from([(3, 'Z'), (0, 'x'), (2, 'y'), (4, 'I')]);
+        assert_eq!(PauliString::from_indexed_paulis(indexed).unwrap(), expected);
+        let groups = [
+            ('X', vec![0, 0]),
+            ('I', vec![0, 4]),
+            ('Z', vec![3]),
+            ('Y', vec![2]),
+        ];
+        assert_eq!(PauliString::from_pauli_groups(groups).unwrap(), expected);
+        assert!(PauliString::from_pauli_groups([('X', [4]), ('Y', [4])]).is_err());
+        assert!(PauliString::from_indexed_paulis([(usize::MAX, 'X')]).is_err());
+        assert!(PauliString::from_paulis([4u8]).is_err());
+        assert_eq!(
+            PauliString::from_paulis(Vec::<char>::new()).unwrap().len(),
+            0
+        );
+    }
+
+    #[test]
+    fn bit_arrays_handle_strides_padding_and_simd_boundaries() {
+        let xs = ndarray::array![0xffu8, 0, 1];
+        let zs = ndarray::array![0u8, 1, 0];
+        let p = PauliString::from_ndarray_bit_packed_with_phase(
+            xs.slice(ndarray::s![..;-2]),
+            zs.slice(ndarray::s![..;2]),
+            9,
+            PauliPhase::NegativeImaginary,
+        )
+        .unwrap();
+        assert_eq!(p.to_string(), "-iX_______X");
+        assert_eq!(p.weight(), 2);
+        assert_eq!(p.as_packed_bits(), (&[1, 1][..], &[0, 0][..]));
+        assert_eq!(p.to_ndarray_bit_packed().0, ndarray::array![1, 1]);
+        for n in [0, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 255, 256, 257] {
+            let p = PauliString::from_paulis("IXYZ".chars().cycle().take(n)).unwrap()
+                * PauliPhase::PositiveImaginary;
+            let (xs, zs) = p.to_ndarray_bit_packed();
+            assert_eq!(
+                PauliString::from_ndarray_bit_packed_with_phase(
+                    xs.view(),
+                    zs.view(),
+                    p.len(),
+                    p.phase()
+                )
+                .unwrap(),
+                p
+            );
+            let (xs, zs) = p.to_ndarray();
+            let reversed = PauliString::from_ndarray_with_phase(
+                xs.slice(ndarray::s![..;-1]),
+                zs.slice(ndarray::s![..;-1]),
+                p.phase(),
+            )
+            .unwrap();
+            assert_eq!(reversed, p.slice(None, None, -1).unwrap() * p.phase());
+        }
+    }
+
+    #[test]
+    fn circuit_conjugation_supports_compatible_measurements() {
+        let p: PauliString = "iZ".parse().unwrap();
+        let m: Circuit = "M 0".parse().unwrap();
+        assert_eq!(p.after(&m).unwrap(), p);
+        assert_eq!(p.before(&m).unwrap(), p);
+        assert!("X".parse::<PauliString>().unwrap().after(&m).is_err());
+        assert!(p.before(&"H 1".parse::<Circuit>().unwrap()).is_err());
+        assert_eq!(
+            p.before(&"R 0".parse::<Circuit>().unwrap())
+                .unwrap()
+                .to_string(),
+            "+i_"
+        );
+    }
+
+    #[test]
+    fn matrix_masks_round_trip_endianness_and_reject_impossible_sizes() {
+        for endian in [crate::Endian::Little, crate::Endian::Big] {
+            for text in ["-i", "iY", "X_ZY", "-iYZX_Y"] {
+                let p: PauliString = text.parse().unwrap();
+                let matrix = p.to_unitary_matrix(endian).unwrap();
+                assert_eq!(
+                    PauliString::from_unitary_matrix(&matrix, endian, false).unwrap(),
+                    p
+                );
+            }
+            assert!(PauliString::new(32).to_unitary_matrix(endian).is_err());
+        }
+    }
 
     #[test]
     fn pauli_string_numpy_style_bit_conversions_match_documented_examples() {
@@ -1790,6 +2026,8 @@ mod tests {
         let p0 = PauliString::random(0);
         assert_eq!(p0.len(), 0);
         assert!(matches!(p0.sign(), -1 | 1));
+        assert!(!PauliString::random_with_imaginary(4, false).has_imaginary_phase());
+        assert_eq!(PauliString::random_with_imaginary(4, true).len(), 4);
     }
 
     #[test]
@@ -1868,8 +2106,26 @@ mod tests {
     fn pauli_string_remaining_public_entrypoints_and_error_paths_are_exercised() {
         let empty = "".parse::<PauliString>().unwrap();
         assert!(empty.is_empty());
+        assert!(PauliString::from_unitary_matrix(&[], crate::Endian::Little, false).is_err());
+        for unsigned in [true, false] {
+            for invalid in [f32::NAN, f32::INFINITY] {
+                let mut matrix = PauliString::new(1)
+                    .to_unitary_matrix(crate::Endian::Little)
+                    .unwrap();
+                matrix[1][0] = Complex32::new(invalid, 0.0);
+                assert!(
+                    PauliString::from_unitary_matrix(&matrix, crate::Endian::Little, unsigned)
+                        .is_err()
+                );
+            }
+        }
         assert_eq!(
-            PauliString::from_unitary_matrix(&[], crate::Endian::Little, false).unwrap(),
+            PauliString::from_unitary_matrix(
+                &[vec![Complex32::new(1.0, 0.0)]],
+                crate::Endian::Little,
+                false
+            )
+            .unwrap(),
             empty
         );
 

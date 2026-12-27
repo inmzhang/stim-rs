@@ -11,9 +11,10 @@ use std::fmt::{self, Display, Formatter};
 ///
 /// ```
 /// fn parse_circuit(text: &str) -> stim::Result<stim::Circuit> {
-///     text.parse::<stim::Circuit>()
-///         .map_err(|e| stim::StimError::new(e.to_string()))
+///     text.parse()
 /// }
+/// assert!(parse_circuit("H 0").is_ok());
+/// assert!(parse_circuit("UNKNOWN 0").is_err());
 /// ```
 pub type Result<T> = std::result::Result<T, StimError>;
 

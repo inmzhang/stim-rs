@@ -1,8 +1,17 @@
 use std::path::Path;
 
-use super::bit_packing::{pack_rows_array, unpack_rows_array};
+use super::bit_packing::{contiguous_slice, pack_rows_array, unpack_rows_array};
 use super::{Result, ShotDataFormat, StimError};
-use ndarray::{Array2, ArrayView2};
+use ndarray::{Array2, ArrayView2, Axis};
+
+pub(crate) fn shot_path<'a>(path: &'a Path, name: &str) -> Result<&'a str> {
+    // The native API reserves an empty string for omitted optional files.
+    if path.as_os_str().is_empty() {
+        return Err(StimError::new(format!("{name} must not be empty")));
+    }
+    path.to_str()
+        .ok_or_else(|| StimError::new(format!("{name} must be valid UTF-8")))
+}
 
 /// Reads shot data from a file in one of Stim's supported formats.
 ///
@@ -27,16 +36,14 @@ use ndarray::{Array2, ArrayView2};
 ///
 /// # Supported formats
 ///
-/// Common format names include:
-/// - `"01"` -- one ASCII character per bit, one line per shot
-/// - `"b8"` -- bit-packed binary, 8 bits per byte, little-endian within bytes
-/// - `"r8"` -- run-length encoded binary
-/// - `"ptb64"` -- partially transposed bit-packed format
-/// - `"dets"` -- detector-event format (`shot D0 D3 L1`)
-/// - `"hits"` -- space-separated indices of set bits
+/// - [`ShotDataFormat::Bits01`] stores a line of zeros and ones per shot.
+/// - [`ShotDataFormat::B8`] packs eight bits per byte, least significant bit first.
+/// - [`ShotDataFormat::R8`] uses binary run-length encoding.
+/// - [`ShotDataFormat::Ptb64`] transposes groups of 64 packed shots.
+/// - [`ShotDataFormat::Dets`] lists named events such as `shot D0 D3 L1`.
+/// - [`ShotDataFormat::Hits`] lists comma-separated indices of set bits.
 ///
-/// See the [Stim result formats documentation](https://github.com/quantumlib/Stim/blob/main/doc/result_formats.md)
-/// for full details.
+/// See [Stim's result formats](https://github.com/quantumlib/Stim/blob/v1.16.0/doc/result_formats.md).
 ///
 /// # Errors
 ///
@@ -46,7 +53,7 @@ use ndarray::{Array2, ArrayView2};
 ///
 /// # Examples
 ///
-/// Round-trip through the `"01"` plain-text format:
+/// Round-trip through [`ShotDataFormat::Bits01`].
 ///
 /// ```
 /// use stim::{read_shot_data_file, write_shot_data_file};
@@ -75,20 +82,113 @@ pub fn read_shot_data_file(
     num_detectors: usize,
     num_observables: usize,
 ) -> Result<Array2<bool>> {
-    let path = filepath
-        .as_ref()
-        .to_str()
-        .ok_or_else(|| StimError::new("filepath must be valid UTF-8"))?;
-    let bit_len = num_measurements + num_detectors + num_observables;
-    let packed = stim_cxx::read_shot_data_file_bit_packed(
+    let data = read_shot_data_file_bit_packed(
+        filepath,
+        format_name,
+        num_measurements,
+        num_detectors,
+        num_observables,
+    )?;
+    let bits = shot_width(num_measurements, num_detectors, num_observables)?;
+    Ok(unpack_rows_array(
+        data.as_slice().unwrap(),
+        data.nrows(),
+        bits,
+    ))
+}
+
+/// Reads shots as two matrices. The first holds measurements followed by
+/// detectors, and the second holds observables, with one row per shot.
+pub fn read_shot_data_file_separate_observables(
+    filepath: impl AsRef<Path>,
+    format_name: ShotDataFormat,
+    num_measurements: usize,
+    num_detectors: usize,
+    num_observables: usize,
+) -> Result<(Array2<bool>, Array2<bool>)> {
+    let shots = read_shot_data_file(
+        filepath,
+        format_name,
+        num_measurements,
+        num_detectors,
+        num_observables,
+    )?;
+    let split = shot_width(num_measurements, num_detectors, 0)?;
+    let (records, observables) = shots.view().split_at(Axis(1), split);
+    Ok((records.to_owned(), observables.to_owned()))
+}
+
+/// Reads little-endian packed rows without expanding each bit to a boolean.
+/// The shape is `(shots, ceil((measurements + detectors + observables) / 8))`.
+/// Unused bits at the end of a row are zero.
+pub fn read_shot_data_file_bit_packed(
+    filepath: impl AsRef<Path>,
+    format_name: ShotDataFormat,
+    num_measurements: usize,
+    num_detectors: usize,
+    num_observables: usize,
+) -> Result<Array2<u8>> {
+    let path = shot_path(filepath.as_ref(), "filepath")?;
+    let packed = stim_cxx::read_shot_data_file_packed(
         path,
         format_name.as_str(),
         num_measurements as u64,
         num_detectors as u64,
         num_observables as u64,
+    )?;
+    Array2::from_shape_vec(
+        (packed.rows as usize, (packed.cols as usize).div_ceil(8)),
+        packed.data,
     )
-    .map_err(StimError::from)?;
-    Ok(unpack_rows_array(&packed, bit_len))
+    .map_err(|err| StimError::new(err.to_string()))
+}
+
+/// Reads packed records and observables, padding each matrix's rows separately.
+/// Observable bit zero starts at the low bit of the first byte even if the
+/// preceding measurements and detectors end in the middle of a byte.
+pub fn read_shot_data_file_bit_packed_separate_observables(
+    filepath: impl AsRef<Path>,
+    format_name: ShotDataFormat,
+    num_measurements: usize,
+    num_detectors: usize,
+    num_observables: usize,
+) -> Result<(Array2<u8>, Array2<u8>)> {
+    let shots = read_shot_data_file_bit_packed(
+        filepath,
+        format_name,
+        num_measurements,
+        num_detectors,
+        num_observables,
+    )?;
+    let split = shot_width(num_measurements, num_detectors, 0)?;
+    let mut records = shots
+        .view()
+        .split_at(Axis(1), split.div_ceil(8))
+        .0
+        .to_owned();
+    let shift = split % 8;
+    if shift != 0 {
+        records
+            .column_mut(split / 8)
+            .mapv_inplace(|b| b & ((1 << shift) - 1));
+    }
+    let observables =
+        Array2::from_shape_fn((shots.nrows(), num_observables.div_ceil(8)), |(r, c)| {
+            let col = split / 8 + c;
+            let pair = [
+                shots[[r, col]],
+                shots.get((r, col + 1)).copied().unwrap_or(0),
+            ];
+            (u16::from_le_bytes(pair) >> shift) as u8
+        });
+    Ok((records, observables))
+}
+
+fn shot_width(measurements: usize, detectors: usize, observables: usize) -> Result<usize> {
+    measurements
+        .checked_add(detectors)
+        .and_then(|n| n.checked_add(observables))
+        .ok_or_else(|| StimError::new("shot data width overflow"))
 }
 
 /// Writes shot data to a file in one of Stim's supported formats.
@@ -107,8 +207,8 @@ pub fn read_shot_data_file(
 /// * `data` - Boolean matrix of shape `(num_shots, total_bits)` where
 ///   `total_bits = num_measurements + num_detectors + num_observables`.
 /// * `filepath` - Path to the file to write data to.
-/// * `format_name` - The output format (see [`read_shot_data_file`] for the
-///   list of supported format names).
+/// * `format_name` - A [`ShotDataFormat`]. [`ShotDataFormat::Ptb64`] requires
+///   a multiple of 64 shots.
 /// * `num_measurements` - How many measurement bits there are per shot.
 /// * `num_detectors` - How many detector bits there are per shot.
 /// * `num_observables` - How many observable bits there are per shot.
@@ -123,7 +223,7 @@ pub fn read_shot_data_file(
 ///
 /// # Examples
 ///
-/// Write two shots of three measurement bits to a `"01"` file:
+/// Write two shots of three measurement bits with [`ShotDataFormat::Bits01`].
 ///
 /// ```
 /// use stim::write_shot_data_file;
@@ -153,11 +253,8 @@ pub fn write_shot_data_file(
     num_detectors: usize,
     num_observables: usize,
 ) -> Result<()> {
-    let path = filepath
-        .as_ref()
-        .to_str()
-        .ok_or_else(|| StimError::new("filepath must be valid UTF-8"))?;
-    let bit_len = num_measurements + num_detectors + num_observables;
+    let path = shot_path(filepath.as_ref(), "filepath")?;
+    let bit_len = shot_width(num_measurements, num_detectors, num_observables)?;
     let packed = pack_rows_array(data, bit_len)?;
     stim_cxx::write_shot_data_file_bit_packed(
         &packed,
@@ -171,32 +268,46 @@ pub fn write_shot_data_file(
     .map_err(StimError::from)
 }
 
+/// Writes rows packed as in [`read_shot_data_file_bit_packed`].
+/// Validates the width before opening the output file. Padding bits are ignored.
+pub fn write_shot_data_file_bit_packed(
+    data: ArrayView2<'_, u8>,
+    filepath: impl AsRef<Path>,
+    format_name: ShotDataFormat,
+    num_measurements: usize,
+    num_detectors: usize,
+    num_observables: usize,
+) -> Result<()> {
+    let stride = shot_width(num_measurements, num_detectors, num_observables)?.div_ceil(8);
+    if stride != data.ncols() {
+        return Err(StimError::new(format!(
+            "expected {stride} bytes per shot, got {}",
+            data.ncols()
+        )));
+    }
+    let path = shot_path(filepath.as_ref(), "filepath")?;
+    let shots = data.nrows() as u64;
+    stim_cxx::write_shot_data_file_bit_packed(
+        &contiguous_slice(data),
+        shots,
+        path,
+        format_name.as_str(),
+        num_measurements as u64,
+        num_detectors as u64,
+        num_observables as u64,
+    )
+    .map_err(StimError::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ShotDataFormat, read_shot_data_file, write_shot_data_file};
-    use ndarray::Array2;
+    use crate::test_util::{bool_matrix, unique_temp_path};
     use std::fs;
-    use std::path::PathBuf;
-    use std::time::SystemTime;
-
-    fn bool_matrix(rows: Vec<Vec<bool>>) -> Array2<bool> {
-        let nrows = rows.len();
-        let ncols = rows.first().map_or(0, Vec::len);
-        Array2::from_shape_vec((nrows, ncols), rows.into_iter().flatten().collect())
-            .expect("rows should be rectangular")
-    }
-
-    fn unique_temp_path_with_extension(name: &str, extension: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("time should move forward")
-            .as_nanos();
-        std::env::temp_dir().join(format!("stim-rs-{name}-{nanos}.{extension}"))
-    }
 
     #[test]
     fn shot_data_file_round_trips_measurement_rows_in_01_format() {
-        let path = unique_temp_path_with_extension("shot-data-01", "01");
+        let path = unique_temp_path("shot-data-01").with_extension("01");
         let data = vec![
             vec![false, true, false, true],
             vec![true, true, false, false],
@@ -226,7 +337,7 @@ mod tests {
 
     #[test]
     fn shot_data_file_round_trips_all_width_kinds_in_b8_format() {
-        let path = unique_temp_path_with_extension("shot-data-b8", "b8");
+        let path = unique_temp_path("shot-data-b8").with_extension("b8");
         let data = vec![
             vec![false, true, true, false, true, false, true],
             vec![true, false, false, true, false, true, false],
@@ -252,7 +363,7 @@ mod tests {
 
     #[test]
     fn shot_data_file_round_trips_detector_and_observable_rows_in_dets_format() {
-        let path = unique_temp_path_with_extension("shot-data-dets", "dets");
+        let path = unique_temp_path("shot-data-dets").with_extension("dets");
         let data = vec![
             vec![false, false, false, false, false, false],
             vec![true, false, true, false, true, false],
@@ -282,7 +393,7 @@ mod tests {
 
     #[test]
     fn write_shot_data_file_rejects_inconsistent_row_widths() {
-        let path = unique_temp_path_with_extension("shot-data-invalid-width", "01");
+        let path = unique_temp_path("shot-data-invalid-width").with_extension("01");
         let data = bool_matrix(vec![vec![true, false, true]]);
 
         let error = write_shot_data_file(data.view(), &path, ShotDataFormat::Bits01, 4, 0, 0)
@@ -301,7 +412,8 @@ mod tests {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
-        let invalid_path = PathBuf::from(OsString::from_vec(vec![0x66, 0x6f, 0x80, 0x6f]));
+        let invalid_path =
+            std::path::PathBuf::from(OsString::from_vec(vec![0x66, 0x6f, 0x80, 0x6f]));
         let data = vec![vec![true, false, true]];
 
         let write_error = write_shot_data_file(

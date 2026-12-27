@@ -29,13 +29,28 @@ use crate::{DemInstructionType, DetectorErrorModel, Result, StimError};
 /// // Display renders the block in DEM text format.
 /// assert!(block.to_string().starts_with("repeat 100 {"));
 /// ```
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct DemRepeatBlock {
     repeat_count: u64,
     block: DetectorErrorModel,
+    tag: String,
 }
 
 impl DemRepeatBlock {
+    pub(super) fn from_native(repeat_count: u64, block: DetectorErrorModel, tag: String) -> Self {
+        Self {
+            repeat_count,
+            block,
+            tag,
+        }
+    }
+
+    /// Returns the repeat block's tag, or an empty string if untagged.
+    #[must_use]
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
     /// Creates a new repeat block with the given count and body.
     ///
     /// The body is cloned into the new block. Subsequent mutations to
@@ -57,12 +72,22 @@ impl DemRepeatBlock {
     /// assert!(stim::DemRepeatBlock::new(0, &body).is_err());
     /// ```
     pub fn new(repeat_count: u64, block: &DetectorErrorModel) -> Result<Self> {
+        Self::with_tag(repeat_count, block, "")
+    }
+
+    /// Constructs an independent tagged copy of a repeated DEM body.
+    pub fn with_tag(
+        repeat_count: u64,
+        block: &DetectorErrorModel,
+        tag: impl Into<String>,
+    ) -> Result<Self> {
         if repeat_count == 0 {
             return Err(StimError::new("Can't repeat 0 times."));
         }
         Ok(Self {
             repeat_count,
             block: block.clone(),
+            tag: tag.into(),
         })
     }
 
@@ -92,17 +117,7 @@ impl DemRepeatBlock {
 
 impl Display for DemRepeatBlock {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "repeat {} {{", self.repeat_count)?;
-        let body = self.block.to_string();
-        if !body.is_empty() {
-            f.write_str("\n")?;
-            for line in body.lines() {
-                writeln!(f, "    {line}")?;
-            }
-        } else {
-            f.write_str("\n")?;
-        }
-        f.write_str("}")
+        crate::common::write_repeat_block(f, "repeat", &self.tag, self.repeat_count, &self.block)
     }
 }
 
@@ -110,11 +125,23 @@ impl fmt::Debug for DemRepeatBlock {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "stim::DemRepeatBlock({}, {:?})",
+            "stim::DemRepeatBlock({}, {:?}",
             self.repeat_count, self.block
-        )
+        )?;
+        if !self.tag.is_empty() {
+            write!(f, ", tag={:?}", self.tag)?;
+        }
+        f.write_str(")")
     }
 }
+
+impl PartialEq for DemRepeatBlock {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for DemRepeatBlock {}
 
 impl PartialOrd for DemRepeatBlock {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
@@ -126,14 +153,19 @@ impl Ord for DemRepeatBlock {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.repeat_count
             .cmp(&other.repeat_count)
-            .then_with(|| self.block.to_string().cmp(&other.block.to_string()))
+            .then_with(|| self.tag.cmp(&other.tag))
+            .then_with(|| self.block.iter().cmp(other.block.iter()))
     }
 }
 
 impl Hash for DemRepeatBlock {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.repeat_count.hash(state);
-        self.block.to_string().hash(state);
+        self.tag.hash(state);
+        self.block.len().hash(state);
+        for item in self.block.iter() {
+            item.hash(state);
+        }
     }
 }
 

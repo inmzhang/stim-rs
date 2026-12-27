@@ -1,0 +1,80 @@
+name: Benchmarks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'stim/**'
+      - 'stim-cxx/**'
+      - 'tools/bench*'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/benchmark.yml'
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Optional branch, tag, or SHA to measure on the same runner using this harness
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  STIM_RS_BUILD_FROM_SOURCE: "1"
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ hashFiles('stim-cxx/upstream.toml') }}
+          cache-workspace-crates: true
+      - uses: actions/checkout@v7
+        if: inputs.baseline != ''
+        with:
+          ref: ${{ inputs.baseline }}
+          submodules: recursive
+          path: .benchmark-baseline
+          persist-credentials: false
+      - name: Measure requested baseline
+        if: inputs.baseline != ''
+        run: |
+          mv .benchmark-baseline "$RUNNER_TEMP/baseline"
+          mkdir -p "$RUNNER_TEMP/baseline/stim/benches" "$RUNNER_TEMP/reports"
+          cp stim/benches/bindings.rs "$RUNNER_TEMP/baseline/stim/benches/"
+          cd "$RUNNER_TEMP/baseline"
+          if ! grep -q '^name = "bindings"$' stim/Cargo.toml; then
+            printf '\n[[bench]]\nname = "bindings"\nharness = false\n' >> stim/Cargo.toml
+          fi
+          python3 "$GITHUB_WORKSPACE/tools/benchmark.py" --output "$RUNNER_TEMP/reports/baseline.json"
+      - name: Check native results, then measure latency and peak RSS
+        env:
+          QUICK: ${{ github.event_name == 'pull_request' }}
+          COMPARE: ${{ inputs.baseline != '' }}
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/reports"
+          opts=(--output "$RUNNER_TEMP/reports/benchmark.json")
+          if [[ "$QUICK" == true ]]; then opts+=(--quick); fi
+          if [[ "$COMPARE" == true ]]; then opts+=(--baseline "$RUNNER_TEMP/reports/baseline.json"); fi
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+          python3 tools/benchmark.py "${opts[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: stim-bench-${{ github.sha }}
+          path: ${{ runner.temp }}/reports/*.json
+          if-no-files-found: error

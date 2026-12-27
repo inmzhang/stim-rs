@@ -95,8 +95,7 @@ pub struct DemTarget {
 /// `[x, y]` or `[x, y, t]` for space-time coordinates).
 ///
 /// `DemTargetWithCoords` implements `Eq`, `Ord`, `Hash`, `Display`, and `Debug`
-/// (floating-point coordinates are compared bitwise for ordering and hashing
-/// purposes).
+/// with a total order on coordinates. Signed zeros compare equal.
 ///
 /// # Examples
 ///
@@ -107,7 +106,7 @@ pub struct DemTarget {
 /// assert_eq!(with_coords.coords(), &[1.0, -2.5, 3.25]);
 /// assert_eq!(with_coords.to_string(), "D5[coords 1,-2.5,3.25]");
 /// ```
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct DemTargetWithCoords {
     dem_target: DemTarget,
     coords: Vec<f64>,
@@ -471,6 +470,12 @@ impl DemTargetWithCoords {
     }
 }
 
+impl PartialEq for DemTargetWithCoords {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
 impl Eq for DemTargetWithCoords {}
 
 impl PartialOrd for DemTargetWithCoords {
@@ -483,33 +488,21 @@ impl Ord for DemTargetWithCoords {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.dem_target
             .cmp(&other.dem_target)
-            .then_with(|| compare_coord_slices(&self.coords, &other.coords))
+            .then_with(|| crate::common::compare_f64_slices(&self.coords, &other.coords))
     }
 }
 
 impl std::hash::Hash for DemTargetWithCoords {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.dem_target.hash(state);
-        for coord in &self.coords {
-            coord.to_bits().hash(state);
-        }
+        crate::common::hash_f64_slice(&self.coords, state);
     }
 }
 
 impl Display for DemTargetWithCoords {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.dem_target)?;
-        if !self.coords.is_empty() {
-            f.write_str("[coords ")?;
-            for (index, coord) in self.coords.iter().enumerate() {
-                if index > 0 {
-                    f.write_str(",")?;
-                }
-                write!(f, "{coord}")?;
-            }
-            f.write_str("]")?;
-        }
-        Ok(())
+        crate::common::write_coords(f, &self.coords)
     }
 }
 
@@ -525,16 +518,6 @@ impl fmt::Debug for DemTargetWithCoords {
 fn parse_u64(text: &str, kind: &str) -> Result<u64> {
     text.parse::<u64>()
         .map_err(|_| StimError::new(format!("failed to parse {kind}: {text:?}")))
-}
-
-fn compare_coord_slices(left: &[f64], right: &[f64]) -> std::cmp::Ordering {
-    for (l, r) in left.iter().zip(right.iter()) {
-        let cmp = l.to_bits().cmp(&r.to_bits());
-        if cmp != std::cmp::Ordering::Equal {
-            return cmp;
-        }
-    }
-    left.len().cmp(&right.len())
 }
 
 #[cfg(test)]

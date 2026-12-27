@@ -89,15 +89,60 @@ impl std::hash::Hash for Flow {
 }
 
 impl Flow {
-    pub(crate) fn from_canonical_text(text: String) -> Self {
-        let (input, output, measurements, observables) = parse_flow_text(&text);
+    pub(crate) fn from_data(data: stim_cxx::FlowData) -> Self {
+        let (text, input, output, measurements, observables) = data.into_parts();
         Self {
             text,
-            input,
-            output,
+            input: crate::PauliString::from_real(input),
+            output: crate::PauliString::from_real(output),
             measurements,
             observables,
         }
+    }
+
+    pub(crate) fn as_ref(&self) -> stim_cxx::FlowRef<'_> {
+        stim_cxx::FlowRef::new(
+            &self.input.inner,
+            &self.output.inner,
+            &self.measurements,
+            &self.observables,
+        )
+    }
+
+    /// Builds a flow from Pauli strings and XOR terms. Repeated terms cancel.
+    /// Use a zero-length Pauli string for the identity on either side.
+    ///
+    /// ```
+    /// let flow = stim::Flow::from_parts(&"Z".parse()?, &stim::PauliString::new(0), &[-1], &[2, 2])?;
+    /// assert_eq!(flow.to_string(), "Z -> rec[-1]");
+    /// # Ok::<(), stim::StimError>(())
+    /// ```
+    pub fn from_parts(
+        input: &crate::PauliString,
+        output: &crate::PauliString,
+        measurements: &[i32],
+        included_observables: &[u64],
+    ) -> crate::Result<Self> {
+        if input.has_imaginary_phase() != output.has_imaginary_phase() {
+            return Err(crate::StimError::new(
+                "Anti-Hermitian flows aren't allowed.",
+            ));
+        }
+        let parts = stim_cxx::FlowRef::new(
+            &input.inner,
+            &output.inner,
+            measurements,
+            included_observables,
+        );
+        Ok(Self::from_data(stim_cxx::flow_from_parts(&parts)?))
+    }
+
+    /// Multiplies compatible stabilizer flows. Reports anticommuting flows as an error.
+    pub fn try_mul(&self, rhs: &Self) -> crate::Result<Self> {
+        Ok(Self::from_data(stim_cxx::multiply_flows(
+            &self.as_ref(),
+            &rhs.as_ref(),
+        )?))
     }
 
     /// Creates a flow by parsing and canonicalizing Stim flow shorthand text.
@@ -119,9 +164,15 @@ impl Flow {
     /// assert_eq!(flow.to_string(), "__X -> obs[3]");
     /// ```
     pub fn new(text: &str) -> crate::Result<Self> {
-        stim_cxx::canonicalize_flow_text(text)
-            .map(Self::from_canonical_text)
-            .map_err(crate::StimError::from)
+        // Older Rust flow text sometimes used a leading 1 in a dense identity term.
+        let normalized;
+        let text = if text.contains(" -> 1_") {
+            normalized = text.replacen(" -> 1_", " -> __", 1);
+            &normalized
+        } else {
+            text
+        };
+        Ok(Self::from_data(stim_cxx::parse_flow(text)?))
     }
 
     /// Returns the flow's input Pauli string (the stabilizer before the circuit acts).
@@ -279,117 +330,9 @@ impl Mul for Flow {
     type Output = Self;
 
     fn mul(self, rhs: Self) -> Self::Output {
-        let text = stim_cxx::multiply_flow_texts(&self.text, &rhs.text)
-            .expect("flow multiplication between previously valid canonical flows should succeed");
-        Self::from_canonical_text(text)
+        self.try_mul(&rhs)
+            .expect("cannot multiply incompatible flows")
     }
-}
-
-fn parse_flow_text(text: &str) -> (crate::PauliString, crate::PauliString, Vec<i32>, Vec<u64>) {
-    let (input_text, rest) = text
-        .split_once(" -> ")
-        .expect("canonical flow text should contain an arrow");
-    let input = parse_flow_pauli(input_text);
-    let mut output = crate::PauliString::new(0);
-    let mut measurements = Vec::new();
-    let mut observables = Vec::new();
-
-    for segment in rest.split(" xor ") {
-        if let Some(value) = segment
-            .strip_prefix("rec[")
-            .and_then(|tail| tail.strip_suffix(']'))
-        {
-            measurements.push(
-                value
-                    .parse::<i32>()
-                    .expect("canonical rec target should contain an integer"),
-            );
-        } else if let Some(value) = segment
-            .strip_prefix("obs[")
-            .and_then(|tail| tail.strip_suffix(']'))
-        {
-            observables.push(
-                value
-                    .parse::<u64>()
-                    .expect("canonical obs target should contain an integer"),
-            );
-        } else {
-            output = parse_flow_pauli(segment);
-        }
-    }
-
-    (input, output, measurements, observables)
-}
-
-fn parse_flow_pauli(text: &str) -> crate::PauliString {
-    if text == "1" || text == "+1" {
-        return crate::PauliString::new(0);
-    }
-    if text == "-1" {
-        return crate::PauliString::from_real_sign_and_body(-1, "");
-    }
-    normalize_flow_pauli_text(text)
-        .parse::<crate::PauliString>()
-        .expect("canonical flow pauli term should be parseable as a PauliString")
-}
-
-fn normalize_flow_pauli_text(text: &str) -> String {
-    let (sign, body) = text
-        .strip_prefix('-')
-        .map_or(("", text), |body| ("-", body));
-    if body == "1" {
-        return sign.to_string();
-    }
-    if is_sparse_flow_pauli_body(body) {
-        return normalize_sparse_flow_pauli_body(sign, body);
-    }
-    if body.bytes().any(|c| c == b'1') {
-        return format!("{sign}{}", body.replace('1', "_"));
-    }
-    format!("{sign}{body}")
-}
-
-fn is_sparse_flow_pauli_body(body: &str) -> bool {
-    body.split('*').all(|term| {
-        let mut chars = term.chars();
-        matches!(chars.next(), Some('I' | 'X' | 'Y' | 'Z' | 'x' | 'y' | 'z')) && {
-            let mut has_index = false;
-            for c in chars {
-                if !c.is_ascii_digit() {
-                    return false;
-                }
-                has_index = true;
-            }
-            has_index
-        }
-    })
-}
-
-fn normalize_sparse_flow_pauli_body(sign: &str, body: &str) -> String {
-    let mut result = Vec::<u8>::new();
-    for term in body.split('*') {
-        if term.len() < 2 {
-            panic!("canonical sparse flow pauli term should include a Pauli and a qubit index");
-        }
-        let (pauli_text, index_text) = term.split_at(1);
-        let pauli = pauli_text.as_bytes()[0].to_ascii_uppercase();
-        let index = index_text
-            .parse::<usize>()
-            .expect("canonical sparse flow pauli term should contain a usize qubit index");
-        if !matches!(pauli, b'I' | b'X' | b'Y' | b'Z') {
-            panic!("canonical sparse flow pauli term should start with I, X, Y, or Z");
-        }
-        if result.len() <= index {
-            result.resize(index + 1, b'_');
-        }
-        if pauli != b'I' {
-            result[index] = pauli;
-        }
-    }
-    format!(
-        "{sign}{}",
-        String::from_utf8(result).expect("normalized sparse Pauli body should be ASCII")
-    )
 }
 
 #[cfg(test)]
@@ -397,6 +340,28 @@ mod tests {
     use std::str::FromStr;
 
     use super::Flow;
+
+    #[test]
+    fn parts_preserve_sign_and_cancel_duplicates() {
+        let x = "iX".parse().unwrap();
+        let y = "-iY".parse().unwrap();
+        let flow = Flow::from_parts(&x, &y, &[1, -1, 1], &[5, 4, 2, 5]).unwrap();
+        assert_eq!(
+            flow.to_string(),
+            "X -> -Y xor rec[-1] xor obs[2] xor obs[4]"
+        );
+        assert!(Flow::from_parts(&x, &"Y".parse().unwrap(), &[], &[]).is_err());
+        assert!(Flow::from_parts(&x, &y, &[], &[u64::MAX]).is_err());
+        assert!(
+            Flow::new("1 -> X")
+                .unwrap()
+                .try_mul(&Flow::new("1 -> Z").unwrap())
+                .is_err()
+        );
+        let negative = Flow::new("X -> -rec[-1]").unwrap();
+        assert_eq!(negative.output().sign(), -1);
+        assert_eq!(negative.measurements(), &[-1]);
+    }
 
     #[test]
     fn flow_from_text_canonicalizes_documented_examples() {
@@ -440,18 +405,18 @@ mod tests {
 
     #[test]
     fn flow_from_canonical_text_accepts_flow_pauli_identity_markers() {
-        let flow = Flow::from_canonical_text("X_ -> 1_ xor rec[-1]".to_string());
+        let flow = Flow::new("X_ -> 1_ xor rec[-1]").unwrap();
         assert_eq!(flow.output(), &"__".parse::<crate::PauliString>().unwrap());
         assert_eq!(flow.measurements(), &[-1]);
 
-        let flow = Flow::from_canonical_text("X_ -> 1_X xor rec[-1]".to_string());
+        let flow = Flow::new("X_ -> 1_X xor rec[-1]").unwrap();
         assert_eq!(flow.output(), &"__X".parse::<crate::PauliString>().unwrap());
         assert_eq!(flow.measurements(), &[-1]);
     }
 
     #[test]
     fn flow_from_canonical_text_accepts_sparse_flow_pauli_terms() {
-        let flow = Flow::from_canonical_text("X15*X21 -> Z20 xor rec[-1]".to_string());
+        let flow = Flow::new("X15*X21 -> Z20 xor rec[-1]").unwrap();
         assert_eq!(
             flow.input(),
             &"_______________X_____X"

@@ -1,6 +1,6 @@
 [package]
 name = "stim"
-version = "0.4.5"
+version = "0.5.0"
 authors.workspace = true
 repository.workspace = true
 edition.workspace = true
@@ -12,7 +12,11 @@ readme = "README.md"
 documentation = "https://docs.rs/stim"
 keywords = ["quantum", "stim", "stabilizer", "qec", "bindings"]
 categories = ["api-bindings", "simulation", "science"]
-include = ["src/**", "Cargo.toml", "README.md"]
+include = ["src/**", "benches/**", "examples/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+
+[[bench]]
+name = "bindings"
+harness = false
 
 [package.metadata.docs.rs]
 default-target = "x86_64-unknown-linux-gnu"
@@ -22,4 +26,4 @@ targets = []
 cxx = "1.0.205"
 ndarray = "0.17.2"
 num-complex = "0.4.6"
-stim-cxx = { path = "../stim-cxx", version = "0.4.5" }
+stim-cxx = { path = "../stim-cxx", version = "0.5.0" }
