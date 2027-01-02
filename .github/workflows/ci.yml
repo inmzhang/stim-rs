@@ -114,7 +114,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2
       - run: uvx ruff check tools
       - run: uvx ruff format --check tools
-      - uses: crate-ci/typos@v1.47.2
+      - uses: crate-ci/typos@v1.54.1
 
   coverage:
     if: github.event_name != 'pull_request'
